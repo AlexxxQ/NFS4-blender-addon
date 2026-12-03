@@ -205,8 +205,8 @@ def _transform_shape_uvs(uvs, flags):
 	return uvs
 
 
-def _read_track_psh_atlas(psh_path):
-	"""Decode the full PS1 track texture page from packed VRAM words."""
+def _read_track_psh_atlas(psh_path, shape_name=None):
+	"""Decode a PS1 texture page or a single named shape."""
 	if not psh_path or not os.path.isfile(psh_path):
 		return None
 	with open(psh_path, 'rb') as stream:
@@ -216,8 +216,17 @@ def _read_track_psh_atlas(psh_path):
 	count = struct.unpack_from('<I', data, 8)[0]
 	if count > 4096 or 16 + count * 8 > len(data):
 		return None
-	pixels = array('f', [0.0]) * (TRACK_ATLAS_WIDTH * TRACK_ATLAS_HEIGHT * 4)
-	for index in range(count):
+	image_width, image_height = TRACK_ATLAS_WIDTH, TRACK_ATLAS_HEIGHT
+	indices = range(count)
+	pixels = None
+	if shape_name is None:
+		pixels = array('f', [0.0]) * (image_width * image_height * 4)
+	else:
+		selected = next((i for i in indices if data[16 + i * 8:20 + i * 8] == shape_name), None)
+		if selected is None:
+			return None
+		indices = (selected,)
+	for index in indices:
 		entry = 16 + index * 8
 		offset = struct.unpack_from('<I', data, entry + 4)[0]
 		if offset + 16 > len(data):
@@ -233,7 +242,7 @@ def _read_track_psh_atlas(psh_path):
 		x0 = x_words * x_scale
 		if width <= 0 or height <= 0 or width > 1024 or height > 512:
 			continue
-		if x0 + width > TRACK_ATLAS_WIDTH or y + height > TRACK_PAGE_HEIGHT:
+		if shape_name is None and (x0 + width > TRACK_ATLAS_WIDTH or y + height > TRACK_PAGE_HEIGHT):
 			continue
 		row_bytes = ((width * depth + 15) & ~15) // 8
 		pixel_offset = offset + 16
@@ -252,10 +261,14 @@ def _read_track_psh_atlas(psh_path):
 				alpha = 0.0 if word == 0 else (0.5 if word & 0x8000 else 1.0)
 				palette.append(((word & 31) / 31.0, ((word >> 5) & 31) / 31.0,
 				                ((word >> 10) & 31) / 31.0, alpha))
+		layer_y = depth_code * TRACK_PAGE_HEIGHT + y
+		if shape_name is not None:
+			image_width, image_height = width, height
+			pixels = array('f', [0.0]) * (width * height * 4)
+			x0 = layer_y = 0
 		for py in range(height):
 			src_row = pixel_offset + py * row_bytes
-			layer_y = depth_code * TRACK_PAGE_HEIGHT + y
-			dst_row = (TRACK_ATLAS_HEIGHT - 1 - (layer_y + py)) * TRACK_ATLAS_WIDTH
+			dst_row = (image_height - 1 - (layer_y + py)) * image_width
 			for px in range(width):
 				if depth == 4:
 					packed = data[src_row + px // 2]
@@ -272,7 +285,10 @@ def _read_track_psh_atlas(psh_path):
 				pixels[dst + 1] = color[1]
 				pixels[dst + 2] = color[2]
 				pixels[dst + 3] = color[3]
-	image = bpy.data.images.new(os.path.basename(psh_path), TRACK_ATLAS_WIDTH, TRACK_ATLAS_HEIGHT, alpha=True)
+	if pixels is None:
+		return None
+	name = os.path.basename(psh_path) if shape_name is None else shape_name.decode('ascii')
+	image = bpy.data.images.new(name, image_width, image_height, alpha=True)
 	image.pixels.foreach_set(pixels)
 	image.update()
 	image.pack()

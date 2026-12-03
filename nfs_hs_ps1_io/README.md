@@ -43,10 +43,12 @@ For HD texture replacement, resize or replace the matching PSH atlas image in th
 
 ## Horizon import
 
-Choose **File > Import > NFS HS PS1 Horizon (.BIN)** and select a track BIN such as ZTR03.BIN. Keep the matching PSH page in the same folder and select the sky preset corresponding to the track import. The importer adds an editable inward-facing sky dome and horizon ring as one mesh, with UVs, packed textures and emission materials. Its radius is in Blender units. This is a static reconstruction; stars, weather animation and lens effects are not imported.
+Choose **File > Import > NFS HS PS1 Horizon (.BIN)** and select a track BIN such as ZTR03.BIN. Keep the matching PSH page in the same folder and select a sky preset. The importer adds an editable inward-facing sky dome and horizon ring as one mesh, with UVs, packed textures and emission materials. Presets with stars or a moon add separate preview objects under the horizon. Keep ZSFX.PSH alongside the track files to load the original moon texture. The game draws the stars from its preset, and uses the exported moon image when available.
 
 ### Export to the port
 
-Select the imported horizon object and use **File > Export > NFS HS PS1 Horizon (.SKY)**. Save the suggested filename in the game's DATA folder. For ZTR03 the names are ZTR03_0.SKY (clear day), ZTR03_1.SKY (clear night), ZTR03_2.SKY (wet day), and ZTR03_3.SKY (wet night). Rebuild the port and use the HD renderer to load the custom mesh. The original BIN and PSH files still supply the track settings and stock horizon when no custom file is installed.
+Select the imported horizon object and use **File > Export > NFS HS PS1 Horizon (.SKY)**. The **Sky preset** defaults to the object's imported preset and updates the filename when changed. Select the game's DATA folder. For ZTR03 the names are ZTR03_0.SKY (clear day), ZTR03_1.SKY (clear night), ZTR03_2.SKY (wet day), and ZTR03_3.SKY (wet night). The selected preset sets the destination for the current mesh. Use the HD renderer to load the custom mesh. The original BIN and PSH files still supply the track settings and stock horizon when no custom file is installed.
 
 The export uses evaluated triangles, the active UV map, Sky tint corner colors, and one Image Texture per material. Images are embedded in the SKY file. The game places the mesh around the viewing camera with the track's axis convention. Procedural node effects are not exported. The NFS horizon layer face attribute selects whether a face renders behind or in front of stars and celestial effects.
+
+To replace the moon, open a new image in the **Image Texture** node of **NFS Moon (Preview)**, then select and export its parent horizon. The updated HD renderer uses the new image at the position and size set by the game. Existing SKY files without a moon image keep the original moon sprite.
