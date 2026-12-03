@@ -4,10 +4,10 @@ import json
 import os
 import struct
 from collections import Counter
-from array import array
 import tempfile
 
 import bpy
+import numpy as np
 from bpy.types import Operator
 from bpy.props import StringProperty, EnumProperty, BoolProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper, axis_conversion
@@ -56,112 +56,16 @@ def write_bigf(entries):
     return b"BIGF" + struct.pack(">III", offset, len(entries), data_offset) + table + b"".join(payloads)
 
 
-def _rgb555(r, g, b):
-    # A zero PS1 CLUT word is transparent, so keep opaque black nonzero.
-    value = (int(round(r * 31)) & 31) | ((int(round(g * 31)) & 31) << 5) | ((int(round(b * 31)) & 31) << 10)
-    return value or 1
-
-
-def _psh_edited(data, image):
-    """Patch PSH pixels/palettes from its Blender 256x256 atlas, preserving layout."""
-    if data[:4] != b"SHPP" or tuple(image.size) != (256, 256):
-        return data
-    rgba = array('f', [0.0]) * (256 * 256 * 4)
-    image.pixels.foreach_get(rgba)
-    out = bytearray(data)
-    count = struct.unpack_from('<I', data, 8)[0]
-    if count > 4096 or 16 + count * 8 > len(data):
-        return data
-    for i in range(count):
-        ent = 16 + i * 8
-        off = struct.unpack_from('<I', data, ent + 4)[0]
-        if off + 16 > len(data):
-            continue
-        typ = data[off]
-        depth_code = typ & 3
-        if depth_code not in (0, 1, 2):
-            continue
-        depth = (4, 8, 16)[depth_code]
-        w, h = struct.unpack_from('<hh', data, off + 4)
-        pos = struct.unpack_from('<I', data, off + 12)[0]
-        x0 = (pos & 0xFFF) * (4 if depth == 4 else 2 if depth == 8 else 1)
-        y0 = (pos >> 16) & 0xFFF
-        if w <= 0 or h <= 0 or x0 + w > 256 or y0 + h > 256:
-            continue
-        row_bytes = ((w * depth + 15) & ~15) // 8
-        pix_off = off + 16
-        if pix_off + row_bytes * h > len(data):
-            continue
-        colors, alpha_modes = [], []
-        for y in range(h):
-            row, mode_row = [], []
-            for x in range(w):
-                src = ((255 - (y0 + y)) * 256 + x0 + x) * 4
-                c = tuple(max(0, min(31, int(round(rgba[src + k] * 31)))) for k in range(3))
-                a = rgba[src + 3]
-                row.append(c)
-                mode_row.append(0 if a < 0.25 else (1 if a < 0.75 else 2))
-            colors.append(row)
-            alpha_modes.append(mode_row)
-        if depth == 16:
-            for y, row in enumerate(colors):
-                for x, c in enumerate(row):
-                    mode = alpha_modes[y][x]
-                    rgb = c[0] | c[1] << 5 | c[2] << 10
-                    word = 0 if mode == 0 else (rgb | (0x8000 if mode == 1 else 0))
-                    if mode == 2 and rgb == 0:
-                        word = 1
-                    struct.pack_into('<H', out, pix_off + y * row_bytes + x * 2, word)
-            continue
-        next_off = data[off + 1] | (data[off + 2] << 8) | (data[off + 3] << 16)
-        pal_off = off + next_off + 16
-        pal_count = 16 if depth == 4 else 256
-        if next_off < 16 or pal_off + pal_count * 2 > len(data):
-            continue
-        transparent = any(mode == 0 for row in alpha_modes for mode in row)
-        freq = Counter((c, mode) for color_row, mode_row in zip(colors, alpha_modes)
-                       for c, mode in zip(color_row, mode_row) if mode != 0)
-        capacity = pal_count - (1 if transparent else 0)
-        selected = []
-        # Keep both opaque and STP states when the source atlas contains them.
-        for mode in (1, 2):
-            candidates = [(sample, amount) for sample, amount in freq.most_common() if sample[1] == mode]
-            if candidates and len(selected) < capacity:
-                selected.append(candidates[0][0])
-        for sample, _ in freq.most_common():
-            if sample not in selected and len(selected) < capacity:
-                selected.append(sample)
-        if not selected and not transparent:
-            selected = [((0, 0, 0), 2)]
-        palette = ([((0, 0, 0), 0)] if transparent else []) + selected
-        palette += [((0, 0, 0), 2)] * (pal_count - len(palette))
-        for pi, (c, mode) in enumerate(palette[:pal_count]):
-            rgb = c[0] | c[1] << 5 | c[2] << 10
-            word = 0 if mode == 0 else (rgb | (0x8000 if mode == 1 else 0))
-            if mode == 2 and rgb == 0:
-                word = 1
-            struct.pack_into('<H', out, pal_off + pi * 2, word)
-        mode_indices = {mode: [i for i, (_, item_mode) in enumerate(palette[:pal_count]) if item_mode == mode]
-                        for mode in (1, 2)}
-        for y, row in enumerate(colors):
-            row_start = pix_off + y * row_bytes
-            out[row_start:row_start + row_bytes] = b'\0' * row_bytes
-            for x, c in enumerate(row):
-                mode = alpha_modes[y][x]
-                if mode == 0 and transparent:
-                    idx = 0
-                else:
-                    candidates = mode_indices.get(mode) or mode_indices[2] or mode_indices[1]
-                    idx = min(candidates, key=lambda n: sum((c[k] - palette[n][0][k]) ** 2 for k in range(3)))
-                if depth == 4:
-                    byte_at = row_start + x // 2
-                    if x & 1:
-                        out[byte_at] |= idx << 4
-                    else:
-                        out[byte_at] |= idx & 15
-                else:
-                    out[row_start + x] = idx & 255
-    return bytes(out)
+def _bind_bmw_z3_brake_overlay(geo_name, geo, slots, colors):
+    if os.path.basename(geo_name).lower() not in {"zzbmwz.geo", "zzbmwzh.geo", "zzbmwzs.geo"}:
+        return
+    base, lit = 24, 30
+    overlay = 57 * 4 + base * 3 * 4
+    if len(geo) < overlay + 4 or struct.unpack_from("<hBB", geo, overlay) != (6, 0, 22):
+        return
+    if slots[base] < 6 and slots[lit] == 255:
+        slots[lit] = slots[base]
+        colors[lit] = colors[base]
 
 
 def _image_png_payload(image):
@@ -184,6 +88,24 @@ def _image_png_payload(image):
     return payload
 
 
+def _hd_png_payload(image):
+    if tuple(image.size) == (512, 512):
+        return _image_png_payload(image)
+    pixels = np.empty(256 * 256 * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    pixels = pixels.reshape(256, 256, 4).repeat(2, axis=0).repeat(2, axis=1)
+    atlas = bpy.data.images.new("NFS HD export", width=512, height=512, alpha=True,
+                                float_buffer=image.is_float)
+    try:
+        atlas.colorspace_settings.name = image.colorspace_settings.name
+        atlas.alpha_mode = image.alpha_mode
+        atlas.pixels.foreach_set(pixels.ravel())
+        atlas.update()
+        return _image_png_payload(atlas)
+    finally:
+        bpy.data.images.remove(atlas)
+
+
 def _collection_materials(collection):
     """Return texture-index materials belonging to this vehicle only."""
     materials = {}
@@ -202,20 +124,40 @@ def _collection_materials(collection):
     return materials
 
 
-def _image_for_psh(name, materials):
+def _replacement_image(material, include_256):
+    if material is None or not material.use_nodes:
+        return None
+    for node in material.node_tree.nodes:
+        if node.type != "TEX_IMAGE" or node.image is None:
+            continue
+        image = node.image
+        size = tuple(image.size)
+        if size == (512, 512) or (include_256 and size == (256, 256) and
+                                  (image.is_dirty or not image.get("nfs_psh_source_file"))):
+            return image
+    return None
+
+
+def _image_for_psh(name, materials, include_256):
     """Find the edited atlas even when the user replaced the imported image datablock."""
     basename = os.path.basename(name)
-    original = bpy.data.images.get(basename)
-    for texture_index in range(51):
-        material = materials.get(texture_index)
-        if material is None or not material.use_nodes:
+    selected = None
+    selected_index = None
+    for texture_index, material in materials.items():
+        if material.get("nfs_psh_source_file") != basename:
             continue
-        for node in material.node_tree.nodes:
-            if (node.type == "TEX_IMAGE" and node.image is not None
-                    and material.get("nfs_psh_source_file") == basename
-                    and tuple(node.image.size) == (512, 512)):
-                return node.image
-    return original
+        image = _replacement_image(material, include_256)
+        if image is None:
+            continue
+        if selected is not None and image != selected:
+            raise ValueError(
+                "%s: materials %d and %d use different HD images (%s and %s). "
+                "Assign the same combined atlas image to both materials."
+                % (basename, selected_index, texture_index, selected.name, image.name)
+            )
+        selected = image
+        selected_index = texture_index
+    return selected
 
 
 def vehicle_geos(entries):
@@ -320,6 +262,11 @@ class ImportNFSVIV(Operator, ImportHelper):
     vehicle: EnumProperty(name="Vehicle", items=enum_geos)
     clear_scene: BoolProperty(name="Clear scene", default=True)
     mirror_left_right: BoolProperty(name="Mirror left/right", default=True)
+    level2_stripes: BoolProperty(
+        name="Level 2 stripes",
+        description="Preview the Level 2 body palette from the original PSH",
+        default=False,
+    )
     car_color: EnumProperty(
         name="Color",
         description="Select the game's indexed vehicle paint color",
@@ -349,15 +296,16 @@ class ImportNFSVIV(Operator, ImportHelper):
                 self.report({"ERROR"}, "Selected GEO was not found in its VIV archive")
                 return {"CANCELLED"}
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_") as temp:
+                hd_geo = dict(entries).get(selected + ".hd")
                 for name, payload in entries:
                     lower_name = name.lower()
                     if name == selected or lower_name.endswith(".psh") or lower_name.endswith(".psh.hd.png"):
                         with open(os.path.join(temp, os.path.basename(name)), "wb") as f:
-                            f.write(payload)
+                            f.write(hd_geo if name == selected and hd_geo is not None else payload)
                 geo_path = os.path.join(temp, os.path.basename(selected))
                 status = geo_import.main(context, geo_path, False, self.clear_scene,
                                          default_geo_matrix(), self.mirror_left_right,
-                                         int(self.car_color))
+                                         int(self.car_color), self.level2_stripes)
             if status == {"CANCELLED"}:
                 return status
             coll = bpy.data.collections.get(os.path.basename(selected))
@@ -376,6 +324,7 @@ class ImportNFSVIV(Operator, ImportHelper):
         self.layout.prop(self, "clear_scene")
         self.layout.prop(self, "mirror_left_right")
         self.layout.prop(self, "car_color")
+        self.layout.prop(self, "level2_stripes")
 
 
 class ExportNFSVIV(Operator, ExportHelper):
@@ -389,8 +338,8 @@ class ExportNFSVIV(Operator, ExportHelper):
         default=False,
     )
     export_psh_edits: BoolProperty(
-        name="Export edited 256x256 PSH pages",
-        description="Re-encode original-size PSH textures from Blender images",
+        name="Include edited 256x256 images in HD mode",
+        description="Store edited 256x256 images as separate HD atlases and preserve original PSH pages",
         default=False,
     )
     hd_palette_color: EnumProperty(
@@ -407,9 +356,7 @@ class ExportNFSVIV(Operator, ExportHelper):
         if coll and coll.get("nfs_viv_source"):
             self.filepath = os.path.splitext(os.path.basename(coll["nfs_viv_source"]))[0] + "_edited.viv"
             for material in _collection_materials(coll).values():
-                image = next((node.image for node in material.node_tree.nodes
-                              if material.use_nodes and node.type == "TEX_IMAGE"
-                              and node.image is not None and tuple(node.image.size) == (512, 512)), None)
+                image = _replacement_image(material, True)
                 if image is not None and "nfs_hd_color_specific" not in material:
                     material["nfs_hd_color_specific"] = False
         return ExportHelper.invoke(self, context, event)
@@ -437,36 +384,42 @@ class ExportNFSVIV(Operator, ExportHelper):
                             raise ValueError("GEO exporter did not produce a file")
                         exported = candidates[0]
                     new_geo = open(exported, "rb").read()
-            replaced = False
+            original_geo = dict(entries).get(geo_member)
+            if original_geo is None:
+                raise ValueError("Original GEO member not found in source archive")
+            hd_geo_member = geo_member + ".hd"
             rebuilt = []
-            hd_images = []
+            hd_images = {}
             hd_members = {}
+            existing_map = b""
             for name, payload in entries:
                 lower_name = name.lower()
                 if lower_name.endswith(".psh.hd.png"):
-                    # Rebuild this generated member from the current Blender image below.
+                    hd_images[lower_name] = (name, payload)
                     continue
-                if name == geo_member:
-                    if new_geo is not None:
-                        payload = new_geo
-                    replaced = True
-                elif lower_name.endswith(".psh"):
-                    image = _image_for_psh(name, materials)
-                    if image is not None:
-                        size = tuple(image.size)
-                        if size == (256, 256) and self.export_psh_edits:
-                            payload = _psh_edited(payload, image)
-                        elif size == (512, 512):
-                            hd_member = name + ".hd.png"
-                            hd_images.append((hd_member, _image_png_payload(image)))
-                            hd_members[name.lower()] = hd_member
+                if lower_name == "nfs4_hd_map.bin":
+                    existing_map = payload
+                    continue
+                if name == hd_geo_member and new_geo is not None:
+                    continue
                 rebuilt.append((name, payload))
-            if not replaced:
-                raise ValueError("Original GEO member not found in source archive")
-            rebuilt = [(n, p) for n, p in rebuilt if n.lower() != "nfs4_hd_map.bin"]
+            if new_geo is not None:
+                rebuilt.append((hd_geo_member, new_geo))
+            for name, _ in entries:
+                if not name.lower().endswith(".psh"):
+                    continue
+                image = _image_for_psh(name, materials, self.export_psh_edits)
+                if image is not None:
+                    hd_member = name + ".hd.png"
+                    hd_images[hd_member.lower()] = (hd_member, _hd_png_payload(image))
+                    hd_members[name.lower()] = hd_member
             source_slots = {"h": 0, "i": 1, "l": 2, "d": 3, "g": 4, "": 5}
             hd_map = bytearray([255] * 51)
             hd_colors = bytearray([255] * 51)
+            if len(existing_map) >= 51:
+                hd_map[:] = existing_map[:51]
+            if len(existing_map) >= 102:
+                hd_colors[:] = existing_map[51:102]
             imported_color = int(coll.get("nfs_viv_color", 255))
             if self.hd_palette_color == "IMPORTED":
                 target_color = imported_color
@@ -484,9 +437,7 @@ class ExportNFSVIV(Operator, ExportHelper):
             for texture_index in range(len(hd_map)):
                 material = materials.get(texture_index)
                 source_file = material.get("nfs_psh_source_file") if material is not None else None
-                image = next((node.image for node in material.node_tree.nodes
-                              if material and material.use_nodes and node.type == "TEX_IMAGE"
-                              and node.image is not None and tuple(node.image.size) == (512, 512)), None) if material else None
+                image = _replacement_image(material, self.export_psh_edits)
                 if not source_file:
                     continue
                 if image is None or source_file.lower() not in hd_members:
@@ -495,6 +446,7 @@ class ExportNFSVIV(Operator, ExportHelper):
                 suffix = stem[-1:] if stem and stem[-1:] in source_slots else ""
                 if suffix in source_slots:
                     hd_map[texture_index] = source_slots[suffix]
+                    hd_colors[texture_index] = 255
                     restrict_to_color = material.get("nfs_hd_color_specific") or (
                         material.get("nfs_psh_palette_color") and source_file.lower() in restricted_palette_sources)
                     if restrict_to_color:
@@ -503,18 +455,16 @@ class ExportNFSVIV(Operator, ExportHelper):
                             hd_colors[texture_index] = target_color
             if has_color_specific_hd and not 0 <= target_color < 16:
                 raise ValueError("This collection has no saved paint color. Choose a color in HD color for palette textures.")
+            geo = dict(rebuilt).get(hd_geo_member, original_geo)
+            _bind_bmw_z3_brake_overlay(geo_member, geo, hd_map, hd_colors)
             if any(value != 255 for value in hd_map):
                 rebuilt.append(("NFS4_HD_MAP.BIN", bytes(hd_map + hd_colors)))
-            rebuilt.extend(hd_images)
+            rebuilt.extend(hd_images.values())
             output = write_bigf(rebuilt)
             with open(self.filepath, "wb") as f:
                 f.write(output)
-            if hd_images:
-                message = "Saved %s and PSH textures with %d embedded 512x512 HD atlas(es)" % (
-                    "GEO" if self.export_geometry else "original GEO", len(hd_images))
-            else:
-                message = "Saved %s and PSH textures; no matching 512x512 atlas was found" % (
-                    "GEO" if self.export_geometry else "original GEO")
+            message = "Preserved original GEO and PSH; saved %d HD atlas(es)%s" % (
+                len(hd_images), " and HD geometry" if new_geo is not None else "")
             self.report({"INFO"}, message)
             return {"FINISHED"}
         except Exception as exc:
@@ -528,15 +478,13 @@ class ExportNFSVIV(Operator, ExportHelper):
             self.layout.label(text="Source GEO: %s" % coll.get("nfs_viv_geo_member", "unknown"))
             self.layout.label(text="Install into the matching vehicle variant VIV.")
         self.layout.prop(self, "export_geometry")
-        self.layout.label(text="UV changes are saved only when Export geometry and UVs is checked")
+        self.layout.label(text="Original GEO and PSH are preserved. Export mesh and UV changes for HD mode.")
         self.layout.prop(self, "export_psh_edits")
         self.layout.prop(self, "hd_palette_color")
         if coll and coll.get("nfs_viv_source"):
             palette_materials = []
             for index, material in sorted(_collection_materials(coll).items()):
-                image = next((node.image for node in material.node_tree.nodes
-                              if material.use_nodes and node.type == "TEX_IMAGE"
-                              and node.image is not None and tuple(node.image.size) == (512, 512)), None)
+                image = _replacement_image(material, self.export_psh_edits)
                 if image is not None and "nfs_hd_color_specific" in material:
                     palette_materials.append((index, material))
             if palette_materials:

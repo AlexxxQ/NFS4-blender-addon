@@ -66,7 +66,7 @@ ACTIVE_CAR_STP_TEXTURES = set()
 ACTIVE_CAR_SEMITRANS_TEXTURES = set()
 
 
-def read_psh_atlas(file_path, car_color=0):
+def read_psh_atlas(file_path, car_color=0, level2_stripes=False):
 	"""Decode a PS1 SHPP texture file into its 256x256 VRAM layout."""
 	with open(file_path, "rb") as file:
 		data = file.read()
@@ -140,7 +140,7 @@ def read_psh_atlas(file_path, car_color=0):
 				continue
 			bank = palette_banks.get(name)
 			if bank:
-				color_row = int(car_color) & 7
+				color_row = (int(car_color) & 7) + (8 if level2_stripes else 0)
 				palette_words = [entry[3] for entry in bank[color_row * 16:(color_row + 1) * 16]]
 			else:
 				palette_words = [struct.unpack_from("<H", data, palette_offset + color_index * 2)[0]
@@ -191,7 +191,7 @@ def read_psh_atlas(file_path, car_color=0):
 	return image, shape_names
 
 
-def load_car_textures(geo_path, car_color=0):
+def load_car_textures(geo_path, car_color=0, level2_stripes=False):
 	"""Find companion PSH files and assign their atlases to GEO texture IDs."""
 	global ACTIVE_CAR_TEXTURES
 	global ACTIVE_CAR_SOURCE_FILES
@@ -206,10 +206,12 @@ def load_car_textures(geo_path, car_color=0):
 		for filename in os.listdir(os.path.dirname(os.path.abspath(geo_path))):
 			if filename.lower().endswith(".psh"):
 				path = os.path.join(os.path.dirname(os.path.abspath(geo_path)), filename)
-				image, shape_names = read_psh_atlas(path, car_color)
+				stem = os.path.splitext(filename)[0].lower()
+				stripe_bank = level2_stripes and stem.endswith(("l", "d"))
+				image, shape_names = read_psh_atlas(path, car_color, stripe_bank)
 				if image is not None:
 					hd_path = path + ".hd.png"
-					if os.path.isfile(hd_path):
+					if os.path.isfile(hd_path) and not stripe_bank:
 						hd_image = bpy.data.images.load(hd_path, check_existing=True)
 						bpy.data.images.remove(image, do_unlink=True)
 						hd_image.name = os.path.basename(filename) + ".HD"
@@ -268,7 +270,7 @@ def mirror_geo_left_right(objects):
 				face[10:12], face[12:14] = face[12:14], face[10:12]
 
 
-def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right=True, car_color=0):
+def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right=True, car_color=0, level2_stripes=False):
 	if bpy.ops.object.mode_set.poll():
 		bpy.ops.object.mode_set(mode='OBJECT')
 	
@@ -276,15 +278,15 @@ def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left
 		print("Clearing scene...")
 		clearScene(context)
 	
-	status = import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right, car_color)
+	status = import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right, car_color, level2_stripes)
 	
 	return status
 
 
-def import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, m, mirror_left_right=True, car_color=0):
+def import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, m, mirror_left_right=True, car_color=0, level2_stripes=False):
 	global ACTIVE_CAR_SEMITRANS_TEXTURES
 	start_time = time.time()
-	load_car_textures(file_path, car_color)
+	load_car_textures(file_path, car_color, level2_stripes)
 	
 	main_collection_name = os.path.basename(file_path)
 	main_collection = bpy.data.collections.new(main_collection_name)

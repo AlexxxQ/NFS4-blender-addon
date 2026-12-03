@@ -14,12 +14,12 @@ The import and export commands are available from **File > Import** and **File >
 
 Use **File > Import > NFS High Stakes PS1 Track (.grp)** and select the base track geometry file, for example `ZTR03.GRP` from the game's `DATA` folder. Keep its matching PSH in the same folder; for night variants such as `ZTR00N.GRP`, the texture file is `ZTR00N0.PSH`. The importer decodes the PSH page into a 4096x768 atlas and maps track and static-object materials to their source shapes.
 
-The default scale is 0.01 and applies consistently to road geometry, static mesh coordinates, and instance positions. **Import Static Objects** is enabled by default and imports the track's shared object definitions and their placements, including chunk props, persistent statics, and midground statics. The objects are grouped into separate collections and use linked meshes for repeated instances. Camera-facing billboards and animated/sign objects are imported in a fixed pose; their in-game camera behavior and animation are not reproduced. Special-condition instance groups are imported into a separate collection when present. Sky/horizon import and track export are not implemented.
+The default scale is 0.01 and applies consistently to road geometry, static mesh coordinates, and instance positions. **Import Static Objects** is enabled by default and imports the track's shared object definitions and their placements, including chunk props, persistent statics, and midground statics. The objects are grouped into separate collections and use linked meshes for repeated instances. Camera-facing billboards and animated/sign objects are imported in a fixed pose; their in-game camera behavior and animation are not reproduced. Special-condition instance groups are imported into a separate collection when present. Track export is not implemented.
 
 ### VIV vehicle workflow
 
 - **File > Import > NFS High Stakes PS1 vehicle archive (.viv)** opens a VIV picker, then a second dialog listing vehicles from every VIV in the selected folder. Choose a vehicle to open its matching archive and import the GEO; duplicate vehicle labels include the archive name. Companion PSH pages are unpacked temporarily and imported as texture atlases. The **Color** setting selects one of the game's 16 palette slots (shown as Color 1–16 because the game data has no names); the first and second groups of eight use the vehicle's L and D palette banks.
-- Select the imported vehicle collection and use **File > Export > NFS High Stakes PS1 vehicle archive (.viv)**. By default, the add-on keeps the original GEO and original 256x256 PSH pages, adding a matching 512x512 image as an embedded HD atlas. Enable **Export geometry** when you have changed the model and want to rebuild its GEO. Enable **Export edited 256x256 PSH pages** only when you intentionally changed an original-size atlas; it is quantized to the original 4/8/16-bit page format. Unrelated archive members are retained.
+- Select the imported vehicle collection and use **File > Export > NFS High Stakes PS1 vehicle archive (.viv)**. The original GEO and PSH supply the game's PS1 graphics. Enable **Export geometry and UVs** to save mesh and UV changes in a separate `.geo.hd` member, which the HD renderer and Blender importer use when available. The exporter embeds assigned 512x512 atlases as HD PNGs. **Include edited 256x256 images in HD mode** also allows edited original-size images and doubles their pixels for the HD atlas.
 - The BMW Z3 garage/race car is the standard BMW Z3 car entry, but the game loads `ZZZBMWZH.VIV` for its high-detail model. The `(H variant)` item in the add-on is that same car's high-detail model. Import/export the H variant when changing its texture pages, and install the result as `ZZZBMWZH.VIV`; the base `ZZZBMWZ.VIV` contains different geometry and texture-page mappings.
 - Export to a new VIV file. The input archive is not overwritten.
 
@@ -34,9 +34,19 @@ For HD texture replacement, resize or replace the matching PSH atlas image in th
 - Updated the viewport framing call for Blender 5 context overrides.
 - Added companion SHPP/PSH texture-page decoding and material image links.
 - Decoded PS1 alpha from zero-valued CLUT colors, matching transparent VRAM texels.
-- Decoded PS1 STP bit 15 as per-pixel 50% alpha and retained it when writing edited PSH pages.
+- Decoded PS1 STP bit 15 as per-pixel 50% alpha.
 - Applies PS1 STP alpha only where both the texel and the GEO face enable semi-transparency; this keeps shared roof/window texture pages opaque on roof faces.
 - Uses Blender's blended surface method only for material IDs with GEO faces that enable STP transparency.
 - Uses dithered rendering with a direct PSH alpha link for vehicle material IDs 4 and 13.
 - Added an optional left/right mirror that reverses face winding and UV corners with the geometry.
 - Added a VIV import color selector that applies the selected car palette bank and row to indexed vehicle textures.
+
+## Horizon import
+
+Choose **File > Import > NFS HS PS1 Horizon (.BIN)** and select a track BIN such as ZTR03.BIN. Keep the matching PSH page in the same folder and select the sky preset corresponding to the track import. The importer adds an editable inward-facing sky dome and horizon ring as one mesh, with UVs, packed textures and emission materials. Its radius is in Blender units. This is a static reconstruction; stars, weather animation and lens effects are not imported.
+
+### Export to the port
+
+Select the imported horizon object and use **File > Export > NFS HS PS1 Horizon (.SKY)**. Save the suggested filename in the game's DATA folder. For ZTR03 the names are ZTR03_0.SKY (clear day), ZTR03_1.SKY (clear night), ZTR03_2.SKY (wet day), and ZTR03_3.SKY (wet night). Rebuild the port and use the HD renderer to load the custom mesh. The original BIN and PSH files still supply the track settings and stock horizon when no custom file is installed.
+
+The export uses evaluated triangles, the active UV map, Sky tint corner colors, and one Image Texture per material. Images are embedded in the SKY file. The game places the mesh around the viewing camera with the track's axis convention. Procedural node effects are not exported. The NFS horizon layer face attribute selects whether a face renders behind or in front of stars and celestial effects.
