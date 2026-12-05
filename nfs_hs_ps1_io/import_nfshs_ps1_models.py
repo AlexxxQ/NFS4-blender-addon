@@ -191,17 +191,26 @@ def read_psh_atlas(file_path, car_color=0, level2_stripes=False):
 	return image, shape_names
 
 
-def load_car_textures(geo_path, car_color=0, level2_stripes=False):
+def load_car_textures(geo_path, car_color=0, level2_stripes=False, hd_map=None):
 	"""Find companion PSH files and assign their atlases to GEO texture IDs."""
 	global ACTIVE_CAR_TEXTURES
 	global ACTIVE_CAR_SOURCE_FILES
 	global ACTIVE_CAR_PALETTE_TEXTURES
 	global ACTIVE_CAR_STP_TEXTURES
+	global ACTIVE_CAR_HD_RESTRICTED
 	ACTIVE_CAR_TEXTURES = {}
 	ACTIVE_CAR_SOURCE_FILES = {}
 	ACTIVE_CAR_PALETTE_TEXTURES = set()
 	ACTIVE_CAR_STP_TEXTURES = set()
+	ACTIVE_CAR_HD_RESTRICTED = set()
 	texture_sources = []
+	hd_sources = {}
+	source_slots = ("h", "i", "l", "d", "g", "")
+	hd_colors = hd_map[51:102] if hd_map is not None and len(hd_map) >= 102 else bytes([255]) * 51
+	hd_slots = set() if hd_map is None or len(hd_map) < 51 else {
+		slot for slot, color in zip(hd_map[:51], hd_colors)
+		if color >= 16 or color == car_color
+	}
 	try:
 		for filename in os.listdir(os.path.dirname(os.path.abspath(geo_path))):
 			if filename.lower().endswith(".psh"):
@@ -210,15 +219,19 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False):
 				stripe_bank = level2_stripes and stem.endswith(("l", "d"))
 				image, shape_names = read_psh_atlas(path, car_color, stripe_bank)
 				if image is not None:
+					source_suffix = stem[-1:] if stem and stem[-1:] in source_slots else ""
+					image["nfs_psh_source_file"] = filename
 					hd_path = path + ".hd.png"
-					if os.path.isfile(hd_path) and not stripe_bank:
+					if (not stripe_bank and (hd_map is None or source_slots.index(source_suffix) in hd_slots)
+							and os.path.isfile(hd_path)):
 						hd_image = bpy.data.images.load(hd_path, check_existing=True)
-						bpy.data.images.remove(image, do_unlink=True)
 						hd_image.name = os.path.basename(filename) + ".HD"
 						hd_image.pack()
-						image = hd_image
-					stem = os.path.splitext(filename)[0].lower()
-					source_suffix = stem[-1:] if stem and stem[-1:] in ("h", "i", "l", "d", "g") else ""
+						hd_sources[source_suffix] = (hd_image, filename)
+						if hd_map is None:
+							bpy.data.images.remove(image, do_unlink=True)
+							image = hd_image
+							image["nfs_psh_source_file"] = filename
 					texture_sources.append((source_suffix, image, shape_names, os.path.basename(filename)))
 	except OSError as error:
 		print("Could not scan companion PSH textures: %s" % error)
@@ -241,13 +254,21 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False):
 			if match is not None:
 				ACTIVE_CAR_TEXTURES[texture_index] = match[0]
 				ACTIVE_CAR_SOURCE_FILES[texture_index] = match[1]
-				match[0]["nfs_psh_source_file"] = match[1]
 				if any(palette_name in match[2] and palette_texture.strip().lower() == name
 				       for palette_name, palette_texture in CAR_PALETTE_TEXTURES.items()):
 					ACTIVE_CAR_PALETTE_TEXTURES.add(texture_index)
 				if name in match[0].get("nfs_ps1_stp_shapes", "").split("|"):
 					ACTIVE_CAR_STP_TEXTURES.add(texture_index)
 				break
+		if hd_map is not None and len(hd_map) >= 51:
+			slot = hd_map[texture_index]
+			color = hd_colors[texture_index]
+			if slot < len(source_slots) and (color >= 16 or color == car_color):
+				hd = hd_sources.get(source_slots[slot])
+				if hd is not None:
+					ACTIVE_CAR_TEXTURES[texture_index], ACTIVE_CAR_SOURCE_FILES[texture_index] = hd
+					if color < 16:
+						ACTIVE_CAR_HD_RESTRICTED.add(texture_index)
 	if ACTIVE_CAR_TEXTURES:
 		print("Loaded companion PSH textures for %d GEO material IDs" % len(ACTIVE_CAR_TEXTURES))
 	else:
@@ -270,7 +291,7 @@ def mirror_geo_left_right(objects):
 				face[10:12], face[12:14] = face[12:14], face[10:12]
 
 
-def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right=True, car_color=0, level2_stripes=False):
+def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right=True, car_color=0, level2_stripes=False, hd_map=None):
 	if bpy.ops.object.mode_set.poll():
 		bpy.ops.object.mode_set(mode='OBJECT')
 	
@@ -278,15 +299,15 @@ def main(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left
 		print("Clearing scene...")
 		clearScene(context)
 	
-	status = import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right, car_color, level2_stripes)
+	status = import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, global_matrix, mirror_left_right, car_color, level2_stripes, hd_map)
 	
 	return status
 
 
-def import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, m, mirror_left_right=True, car_color=0, level2_stripes=False):
+def import_nfshs_ps1_models(context, file_path, is_traffic, clear_scene, m, mirror_left_right=True, car_color=0, level2_stripes=False, hd_map=None):
 	global ACTIVE_CAR_SEMITRANS_TEXTURES
 	start_time = time.time()
-	load_car_textures(file_path, car_color, level2_stripes)
+	load_car_textures(file_path, car_color, level2_stripes, hd_map)
 	
 	main_collection_name = os.path.basename(file_path)
 	main_collection = bpy.data.collections.new(main_collection_name)
@@ -561,6 +582,7 @@ def create_object(index, vertices, normals, faces):
 		if source_file:
 			mat["nfs_psh_source_file"] = source_file
 		mat["nfs_psh_palette_color"] = textureIndex in ACTIVE_CAR_PALETTE_TEXTURES
+		mat["nfs_hd_color_specific"] = textureIndex in ACTIVE_CAR_HD_RESTRICTED
 		if image is not None:
 			nodes = mat.node_tree.nodes
 			shader = next((node for node in nodes if node.type == 'BSDF_PRINCIPLED'), None)

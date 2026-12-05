@@ -138,6 +138,21 @@ def _replacement_image(material, include_256):
     return None
 
 
+def _stock_psh_image(material, source_file):
+    if not material.use_nodes:
+        return None
+    for node in material.node_tree.nodes:
+        if node.type != "BSDF_PRINCIPLED":
+            continue
+        for link in node.inputs["Base Color"].links:
+            texture = link.from_node
+            image = texture.image if texture.type == "TEX_IMAGE" else None
+            if (image is not None and tuple(image.size) == (256, 256)
+                    and not image.is_dirty and image.get("nfs_psh_source_file") == source_file):
+                return image
+    return None
+
+
 def _image_for_psh(name, materials, include_256):
     """Find the edited atlas even when the user replaced the imported image datablock."""
     basename = os.path.basename(name)
@@ -295,6 +310,7 @@ class ImportNFSVIV(Operator, ImportHelper):
             if not any(name == selected for name, _ in vehicle_geos(entries)):
                 self.report({"ERROR"}, "Selected GEO was not found in its VIV archive")
                 return {"CANCELLED"}
+            hd_map = next((data for name, data in entries if name.lower() == "nfs4_hd_map.bin"), b"")
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_") as temp:
                 hd_geo = dict(entries).get(selected + ".hd")
                 for name, payload in entries:
@@ -305,7 +321,7 @@ class ImportNFSVIV(Operator, ImportHelper):
                 geo_path = os.path.join(temp, os.path.basename(selected))
                 status = geo_import.main(context, geo_path, False, self.clear_scene,
                                          default_geo_matrix(), self.mirror_left_right,
-                                         int(self.car_color), self.level2_stripes)
+                                         int(self.car_color), self.level2_stripes, hd_map)
             if status == {"CANCELLED"}:
                 return status
             coll = bpy.data.collections.get(os.path.basename(selected))
@@ -440,7 +456,16 @@ class ExportNFSVIV(Operator, ExportHelper):
                 image = _replacement_image(material, self.export_psh_edits)
                 if not source_file:
                     continue
-                if image is None or source_file.lower() not in hd_members:
+                if image is None:
+                    # The scene may have reverted this material to its imported PSH
+                    # while the VIV on disk still has an older HD override.
+                    if (hd_map[texture_index] < 6
+                            and (hd_colors[texture_index] >= 16 or hd_colors[texture_index] == imported_color)
+                            and _stock_psh_image(material, source_file)):
+                        hd_map[texture_index] = 255
+                        hd_colors[texture_index] = 255
+                    continue
+                if source_file.lower() not in hd_members:
                     continue
                 stem = os.path.splitext(source_file)[0].lower()
                 suffix = stem[-1:] if stem and stem[-1:] in source_slots else ""
