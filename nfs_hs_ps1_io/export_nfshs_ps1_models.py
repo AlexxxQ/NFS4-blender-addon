@@ -44,7 +44,7 @@ VERTEX_SCALE = 256
 NVERTEX_SCALE = 4096
 
 
-def main(context, export_path, export_traffic, m, collections=None):
+def main(context, export_path, export_traffic, m, collections=None, custom_rear_signal=False):
 	os.system('cls')
 	start_time = time.time()
 	
@@ -134,6 +134,9 @@ def main(context, export_path, export_traffic, m, collections=None):
 			
 			Transformer_zObjects.append(Transformer_zObj)
 		
+		if not export_traffic and main_collection.get("nfs_viv_geo_member", "").lower() == "zzbmwzh.geo":
+			place_bmw_z3_upgrade_exhaust(Transformer_zObjects)
+			prepare_bmw_z3_rear_signals(Transformer_zObjects, custom_rear_signal)
 		Transformer_zScene = [header_unk0, header_unk1, Transformer_zObjects]
 		
 		## Writing data
@@ -149,6 +152,47 @@ def main(context, export_path, export_traffic, m, collections=None):
 	elapsed_time = time.time() - start_time
 	print("Elapsed time: %.4fs" % elapsed_time)
 	return {'FINISHED'}
+
+
+def place_bmw_z3_upgrade_exhaust(objects):
+	"""Keep the single upgraded BMW Z3 exhaust on the factory side."""
+	body_x = objects[0][2][0]
+	part = objects[33]
+	local_x = (part[2][0] - body_x) * VERTEX_SCALE / TRANSLATION_SCALE
+	if not part[9] or not all(vertex[0] + local_x > 0 for vertex in part[9]):
+		return
+
+	part[2][0] = 2 * body_x - part[2][0]
+	for stream in (6, 9):
+		part[stream] = [(-x, y, z) for x, y, z in part[stream]]
+	part[7] = {index: (-x, y, z) for index, (x, y, z) in part[7].items()}
+	for face in part[8]:
+		face[3], face[4] = face[4], face[3]
+		face[6], face[7] = face[7], face[6]
+		face[10:12], face[12:14] = face[12:14], face[10:12]
+
+
+def prepare_bmw_z3_rear_signals(objects, custom_atlas):
+	"""Restore the side flag when rear signal faces were recreated in Blender."""
+	high = objects[25]
+	mid = objects[26]
+	high_v = [v for face in high[8] if face[1] == 28 for v in face[9:14:2]]
+	mid_v = [v for face in mid[8] if face[1] == 28 for v in face[9:14:2]]
+	if (custom_atlas and high_v and (min(high_v) < 44 / 255 or max(high_v) > 65 / 255)
+			and mid_v and all(43 / 255 <= v <= 66 / 255 for v in mid_v)
+			and all(face[1] == 28 for face in high[8] + mid[8])):
+		# The stock mid-detail lamps still point into the old atlas region.
+		# Reuse the edited high-detail lamps at this distance.
+		objects[26] = high
+		mid = high
+	body_x = objects[0][2][0]
+	for part in (high,) if mid is high else (high, mid):
+		local_x = (part[2][0] - body_x) * VERTEX_SCALE / TRANSLATION_SCALE
+		for face in part[8]:
+			if face[1] != 28:
+				continue
+			center_x = sum(part[9][vertex][0] for vertex in face[2:5]) / 3 + local_x
+			face[0] = (face[0] & 0x7fff) - (0x8000 if center_x > 0 else 0)
 
 
 def read_object(object):

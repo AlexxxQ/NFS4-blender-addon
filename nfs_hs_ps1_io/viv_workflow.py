@@ -9,7 +9,7 @@ import tempfile
 import bpy
 import numpy as np
 from bpy.types import Operator
-from bpy.props import StringProperty, EnumProperty, BoolProperty
+from bpy.props import StringProperty, EnumProperty, BoolProperty, IntProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper, axis_conversion
 
 from . import import_nfshs_ps1_models as geo_import
@@ -358,6 +358,14 @@ class ExportNFSVIV(Operator, ExportHelper):
         description="Store edited 256x256 images as separate HD atlases and preserve original PSH pages",
         default=False,
     )
+    rear_signal_v_offset: IntProperty(
+        name="Rear turn signal V offset (HD px)",
+        description="Vertical shift from material 28 to 34 in the BMW Z3 H atlas. Positive values move downward",
+        default=20,
+        min=-256,
+        max=254,
+        step=2,
+    )
     hd_palette_color: EnumProperty(
         name="HD color for palette textures",
         description="Limit HD palette-based pages to one paint color",
@@ -385,12 +393,21 @@ class ExportNFSVIV(Operator, ExportHelper):
         source = coll["nfs_viv_source"]
         geo_member = coll["nfs_viv_geo_member"]
         materials = _collection_materials(coll)
+        rear_signal_pair = False
+        if geo_member.lower() == "zzbmwzh.geo":
+            signal_off = materials.get(28)
+            signal_on = materials.get(34)
+            signal_image = _replacement_image(signal_off, self.export_psh_edits)
+            rear_signal_pair = (signal_image is not None
+                                and signal_image == _replacement_image(signal_on, self.export_psh_edits)
+                                and bool(signal_off.get("nfs_psh_source_file")))
         try:
             _, entries = read_bigf(source)
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_export_") as temp:
                 new_geo = None
                 if self.export_geometry:
-                    geo_status = geo_export.main(context, temp, False, default_geo_matrix(), [coll])
+                    geo_status = geo_export.main(context, temp, False, default_geo_matrix(), [coll],
+                                                custom_rear_signal=rear_signal_pair)
                     if geo_status != {"FINISHED"}:
                         raise ValueError("GEO export was cancelled. Check the Blender console; PS1 GEO face indices are one byte, so a face cannot reference a vertex above index 255.")
                     exported = os.path.join(temp, coll.name)
@@ -480,8 +497,22 @@ class ExportNFSVIV(Operator, ExportHelper):
                             hd_colors[texture_index] = target_color
             if has_color_specific_hd and not 0 <= target_color < 16:
                 raise ValueError("This collection has no saved paint color. Choose a color in HD color for palette textures.")
+            if rear_signal_pair and hd_map[28] < 6 and not materials[34].get("nfs_psh_source_file"):
+                # Material 34 can be a spare slot with no imported PSH metadata.
+                hd_map[34], hd_colors[34] = hd_map[28], hd_colors[28]
             geo = dict(rebuilt).get(hd_geo_member, original_geo)
             _bind_bmw_z3_brake_overlay(geo_member, geo, hd_map, hd_colors)
+            if geo_member.lower() == "zzbmwzh.geo" and hd_map[28] == hd_map[34] < 6:
+                # The GEO stores UV offsets in 256-pixel atlas units.
+                if self.rear_signal_v_offset % 2:
+                    raise ValueError("Rear turn signal offset must be an even number of HD pixels.")
+                overlay = 57 * 4 + 28 * 3 * 4
+                if len(geo) < overlay + 4 or struct.unpack_from("<hB", geo, overlay) != (6, 0):
+                    raise ValueError("BMW Z3 rear turn signal overlay 28 -> 34 was not found.")
+                hd_geo = bytearray(geo)
+                hd_geo[overlay + 3] = (self.rear_signal_v_offset // 2) & 255
+                rebuilt = [(name, payload) for name, payload in rebuilt if name != hd_geo_member]
+                rebuilt.append((hd_geo_member, bytes(hd_geo)))
             if any(value != 255 for value in hd_map):
                 rebuilt.append(("NFS4_HD_MAP.BIN", bytes(hd_map + hd_colors)))
             rebuilt.extend(hd_images.values())
@@ -506,6 +537,8 @@ class ExportNFSVIV(Operator, ExportHelper):
         self.layout.label(text="Original GEO and PSH are preserved. Export mesh and UV changes for HD mode.")
         self.layout.prop(self, "export_psh_edits")
         self.layout.prop(self, "hd_palette_color")
+        if coll and coll.get("nfs_viv_geo_member", "").lower() == "zzbmwzh.geo":
+            self.layout.prop(self, "rear_signal_v_offset")
         if coll and coll.get("nfs_viv_source"):
             palette_materials = []
             for index, material in sorted(_collection_materials(coll).items()):
