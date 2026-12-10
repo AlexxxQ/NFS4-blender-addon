@@ -1,54 +1,83 @@
-# Need for Speed High Stakes PS1 GEO Import/Export
+# NFS4 Blender Add-on
 
-Compatibility package prepared for Blender 5.1.2. It includes the original GEO importer, exporter, facet-flag panel, icon, and license.
+Краткое руководство для версии **1.3.22** и Blender **5.1.2**. Установи ZIP через **Edit → Preferences → Add-ons → Install from Disk** и включи **Need for Speed High Stakes PS1 GEO/VIV Import/Export**.
 
-## Install
+## Трассы и статики
 
-1. In Blender, open **Edit > Preferences > Add-ons**.
-2. Choose **Install from Disk** and select `NFS_HS_PS1_IO_Blender_5.1.2_track_import.zip`.
-3. Enable **Need for Speed High Stakes PS1 GEO Import/Export** in the add-on list.
+**File → Import → NFS High Stakes PS1 Track (.grp)** открывает основной файл трассы из `DATA`. Например, для `ZTR03.GRP` нужна текстура `ZTR030.PSH` в той же папке. Имя текстуры образуется добавлением `0` к имени GRP, например `ZTR00N.GRP` → `ZTR00N0.PSH`.
 
-The import and export commands are available from **File > Import** and **File > Export**. Import `.geo` files extracted from the game archives. To load textures automatically, keep the vehicle's companion `.psh` files in the same folder as its `.geo`; the importer decodes the PS1 pages and links images to the material IDs used by the model. The importer also has a **Mirror left/right** option, enabled by default, for GEOs whose steering wheel and driver are on the opposite side.
+| Настройка | Что делает |
+| --- | --- |
+| **Scale** | Масштабирует всю трассу и статики. По умолчанию `0.01`, то есть в 100 раз меньше игровых координат. |
+| **Import Static Objects** | Добавляет знаки, фонари, здания, горы и другие объекты в коллекции. Анимированные объекты импортируются в фиксированной позе. |
+| **Clear Scene** | Убирает текущие коллекции из сцены перед импортом. Сними флаг, чтобы добавить трассу к открытой сцене. |
 
-### PS1 track geometry and static-object import
+Экспорт трассы в GRP пока недоступен. Горизонт можно экспортировать отдельно.
 
-Use **File > Import > NFS High Stakes PS1 Track (.grp)** and select the base track geometry file, for example `ZTR03.GRP` from the game's `DATA` folder. Keep its matching PSH in the same folder; for night variants such as `ZTR00N.GRP`, the texture file is `ZTR00N0.PSH`. The importer decodes the PSH page into a 4096x768 atlas and maps track and static-object materials to their source shapes.
+## Небо и горизонт
 
-The default scale is 0.01 and applies consistently to road geometry, static mesh coordinates, and instance positions. **Import Static Objects** is enabled by default and imports the track's shared object definitions and their placements, including chunk props, persistent statics, and midground statics. The objects are grouped into separate collections and use linked meshes for repeated instances. Camera-facing billboards and animated/sign objects are imported in a fixed pose; their in-game camera behavior and animation are not reproduced. Special-condition instance groups are imported into a separate collection when present. Track export is not implemented.
+1. **File → Import → NFS HS PS1 Horizon (.BIN)**. Выбери BIN трассы, например `ZTR03.BIN`. **Sky preset** выбирает вариант, **Radius** задаёт радиус импортируемого меша. Оставь рядом соответствующий PSH и `ZSFX.PSH` для текстуры луны.
+2. Правь полусферу, кольцо, UV и изображения. Для материала используй до одной **Image Texture**. Цветовой атрибут **Sky tint** умножается на текстуру в игре, белый цвет убирает оттенок. **NFS horizon layer** задаёт порядок отрисовки относительно звёзд и луны (`0` позади них, `1` впереди).
+3. Выдели меш горизонта и выбери **File → Export → NFS HS PS1 Horizon (.SKY)**. **Sky preset** задаёт слот назначения. Сохрани SKY в `DATA` и включи режим HD в порте.
 
-### VIV vehicle workflow
+| Sky preset | Текстура для `ZTR03.BIN` | Игровой файл |
+| --- | --- | --- |
+| **Clear day** | `ZTR030.PSH` | `ZTR03_0.SKY` |
+| **Clear night** | `ZTR03N0.PSH` | `ZTR03_1.SKY` |
+| **Wet day** | `ZTR03W0.PSH` | `ZTR03_2.SKY` |
+| **Wet night** | `ZTR03S0.PSH` | `ZTR03_3.SKY` |
 
-- **File > Import > NFS High Stakes PS1 vehicle archive (.viv)** opens a VIV picker, then a second dialog listing vehicles from every VIV in the selected folder. Choose a vehicle to open its matching archive and import the GEO; duplicate vehicle labels include the archive name. Companion PSH pages are unpacked temporarily and imported as texture atlases. The **Color** setting selects one of the game's 16 palette slots (shown as Color 1–16 because the game data has no names); the first and second groups of eight use the vehicle's L and D palette banks.
-- Select the imported vehicle collection and use **File > Export > NFS High Stakes PS1 vehicle archive (.viv)**. The original GEO and PSH supply the game's PS1 graphics. Enable **Export geometry and UVs** to save mesh and UV changes in a separate `.geo.hd` member, which the HD renderer and Blender importer use when available. The exporter embeds assigned 512x512 atlases as HD PNGs. **Include edited 256x256 images in HD mode** also allows edited original-size images and doubles their pixels for the HD atlas.
-- The BMW Z3 garage/race car is the standard BMW Z3 car entry, but the game loads `ZZZBMWZH.VIV` for its high-detail model. The `(H variant)` item in the add-on is that same car's high-detail model. Import/export the H variant when changing its texture pages, and install the result as `ZZZBMWZH.VIV`; the base `ZZZBMWZ.VIV` contains different geometry and texture-page mappings.
-- Export to a new VIV file. The input archive is not overwritten.
+Чтобы заменить луну, поменяй изображение в **NFS Moon (Preview)** и экспортируй родительский горизонт. Звёзды игра берёт из своего пресета.
 
-For HD texture replacement, resize or replace the matching PSH atlas image in the material with a 512x512 image before exporting. Keep the material ID and its source PSH association. The add-on stores each upgraded atlas and a material-to-atlas map inside the VIV; the modified port reads those members in both the vehicle selection menu and gameplay. Install the exported VIV in the game's `DATA` folder in place of the same vehicle variant. No loose PNG is needed.
+## Машины и HD-атласы
 
-## Compatibility changes
+**File → Import → NFS High Stakes PS1 vehicle archive (.viv)**. Выбери VIV в `DATA`, затем машину в **Vehicle in archive**. Список охватывает VIV из этой папки. Например, **BMW Z3 (H variant)** соответствует `ZZZBMWZH.VIV`.
 
-- Added a package entry point so Blender can install and enable the importer and exporter together.
-- Set the minimum Blender version to 3.6.0.
-- Replaced removed split-normal calculation/free calls with mesh updates while retaining custom-normal import.
-- Updated the facet-flag panel to use Blender mesh attributes.
-- Updated the viewport framing call for Blender 5 context overrides.
-- Added companion SHPP/PSH texture-page decoding and material image links.
-- Decoded PS1 alpha from zero-valued CLUT colors, matching transparent VRAM texels.
-- Decoded PS1 STP bit 15 as per-pixel 50% alpha.
-- Applies PS1 STP alpha only where both the texel and the GEO face enable semi-transparency; this keeps shared roof/window texture pages opaque on roof faces.
-- Uses Blender's blended surface method only for material IDs with GEO faces that enable STP transparency.
-- Uses dithered rendering with a direct PSH alpha link for vehicle material IDs 4 and 13.
-- Added an optional left/right mirror that reverses face winding and UV corners with the geometry.
-- Added a VIV import color selector that applies the selected car palette bank and row to indexed vehicle textures.
+| Настройка импорта | Что делает |
+| --- | --- |
+| **Color** | Выбирает одну из 16 позиций палитры игры. Первые восемь используют банк L, остальные — банк D. |
+| **Level 2 stripes** | Показывает палитру полос апгрейда второго уровня, если она есть у машины. |
+| **Mirror left/right** | Отражает модель поперёк кузова, чтобы скорректировать сторону водителя и ориентацию надписей. |
+| **Clear scene** | Очищает сцену перед импортом. Сними флаг, чтобы оставить в сцене другие модели. |
 
-## Horizon import
+Для HD замени изображение **в узле Image Texture самого материала**. Сохрани номер материала и его привязку к исходному PSH. Выдели коллекцию машины и выбери **File → Export → NFS High Stakes PS1 vehicle archive (.viv)**.
 
-Choose **File > Import > NFS HS PS1 Horizon (.BIN)** and select a track BIN such as ZTR03.BIN. Keep the matching PSH page in the same folder and select a sky preset. The importer adds an editable inward-facing sky dome and horizon ring as one mesh, with UVs, packed textures and emission materials. Presets with stars or a moon add separate preview objects under the horizon. Keep ZSFX.PSH alongside the track files to load the original moon texture. The game draws the stars from its preset, and uses the exported moon image when available.
+| Настройка экспорта | Что делает |
+| --- | --- |
+| **Export geometry and UVs** | Записывает правки мешей и UV в HD GEO. Включай после изменений геометрии или UV. Скрытые в Edit Mode грани пропускаются. |
+| **Include edited 256x256 images in HD mode** | Принимает изменённые атласы 256×256 и увеличивает их до 512×512. Атласы 512×512 экспортируются без этого флага. |
+| **Only selected color** | Ограничивает HD-текстуру отмеченного материала одним цветом кузова. Ищи флаг в блоке **HD color restriction per material**, который появляется для материалов с подходящими HD-изображениями. Для палитровых материалов ограничение распространяется на тот же исходный PSH. |
+| **HD color for palette textures** | Задаёт цвет для отмеченных материалов. Выбери **Imported vehicle color** или конкретный **Color**. Для HD во всех цветах оставь **Only selected color** выключенным. |
+| **Rear turn signal V offset (HD px)** | Для BMW Z3 H задаёт вертикальный сдвиг от материала 28 к 34, когда они используют общий HD-атлас. Положительные значения смещают UV вниз. Шаг 2 px, по умолчанию 20 px. |
 
-### Export to the port
+Экспортируй в отдельный VIV, затем установи его в `DATA` под именем исходного варианта машины. Порт читает HD-геометрию и PNG из архива, а режим PS1 использует исходные GEO и PSH.
 
-Select the imported horizon object and use **File > Export > NFS HS PS1 Horizon (.SKY)**. The **Sky preset** defaults to the object's imported preset and updates the filename when changed. Select the game's DATA folder. For ZTR03 the names are ZTR03_0.SKY (clear day), ZTR03_1.SKY (clear night), ZTR03_2.SKY (wet day), and ZTR03_3.SKY (wet night). The selected preset sets the destination for the current mesh. Use the HD renderer to load the custom mesh. The original BIN and PSH files still supply the track settings and stock horizon when no custom file is installed.
+### Отдельные модели GEO и флаги граней
 
-The export uses evaluated triangles, the active UV map, Sky tint corner colors, and one Image Texture per material. Images are embedded in the SKY file. The game places the mesh around the viewing camera with the track's axis convention. Procedural node effects are not exported. The NFS horizon layer face attribute selects whether a face renders behind or in front of stars and celestial effects.
+**File → Import / Export → Need for Speed High Stakes (1999) PS1 (.geo)** работает с отдельными моделями. При импорте положи рядом PSH машины. Для экспорта укажи папку. Этот пункт сохраняет геометрию, а для упаковки HD-текстур используй экспорт VIV.
 
-To replace the moon, open a new image in the **Image Texture** node of **NFS Moon (Preview)**, then select and export its parent horizon. The updated HD renderer uses the new image at the position and size set by the game. Existing SKY files without a moon image keep the original moon sprite.
+- **Is traffic / Export traffic** — формат модели дорожного трафика.
+- **Forward axis / Up axis** — оси вперёд и вверх при преобразовании координат. **Mirror left/right** и **Clear scene** работают так же, как при импорте VIV.
+- **Object Data Properties → Facet Flag** в Edit Mode редактирует 16-битный флаг последней выбранной грани. Игра читает его в зависимости от типа детали и прохода рендера, например для полупрозрачности и включаемых накладок фонарей.
+
+## Игровое меню и шрифты
+
+Открой **File → Import → NFS High Stakes PS1 Menu and Fonts**. По умолчанию окно показывает архив `ZZZFE.VIV`, шрифты PFN, языковые файлы `ZTEXT`/`ZPTEXT` и отдельные PSH меню и интерфейса. Для извлечённого PSH с нестандартным именем можно отключить фильтр в заголовке окна.
+
+| Что править | Какой файл открыть |
+| --- | --- |
+| Графику меню | `ZZZFE.VIV`, затем пакет `zmain0.psh` (английское меню), `zperm.psh` (общие элементы) или `ztitle.psh` (заставка). Также можно открыть отдельный PSH, например `ZPAUSEEN.PSH` или `ZSHOW.PSH`. HD-тень гаража в ZSHOW, если она есть, открывается как **shad HD**. |
+| Шрифты | `ZTITLE.PFN`, `ZSMALL.PFN`, `ZTINY.PFN` или `ZFONT.PFN` для интерфейса гонки. |
+| Надписи | `ZTEXT.ENG` (меню), `ZPTEXT.ENG` (пауза) или файл другого языка. В Text Editor можно править текст и сохранённые X/Y. Сохраняй ID строк и подстановки вроде `%s`. |
+
+В Image Editor открой боковую панель клавишей **N** и зайди в **NFS4 → Menu and Fonts**. Для пакета спрайтов выбери категорию в **Group**, затем изображение в списке. **Replace Artwork from File** заменяет его пиксели. Для обычных спрайтов и шрифтов используй исходные размеры. **Sprite Origin X/Y** задаёт точку привязки спрайта. **Edit Glyph Metrics** открывает прямоугольники символов, шаг и смещения. Коды символов сохраняй, цвет шрифта задаёт игра.
+
+Фон главного меню открывается как **Assembled Background** из 28 фрагментов на холсте 512×256. Правки на этих участках автоматически распределяются по спрайтам при экспорте. **Apply Background to Tiles** переносит их в отдельные изображения сразу. **Refresh from Tiles** собирает фон после правок отдельных спрайтов. Экраны в центре хранятся в `zyVid*.psh` и импортируются отдельным полотном. **Background with TV Screens (Sample)** показывает, как фон выглядит с одним из таких пакетов. Для раскладок с отражениями или перекрытиями общее полотно служит предпросмотром, а редактируются **Background Tiles**.
+
+Для HD-фона главного меню выбери **Assembled Background** в пакете `zmain0.psh`–`zmain5.psh`. Через **Replace Artwork from File** загрузи PNG размером 1024×512, 1536×768 или 2048×1024. Оставь область телевизоров прозрачной. Выбери **HD Background** и нажми **Export HD Background (.HBG)**. Сохрани файл в `DATA`, например `ZMAIN0.HBG` для английского меню. Порт читает его в режиме HD при запуске игры. Для режима PS1 фон по-прежнему читается из VIV.
+
+**Export NFS Menu Asset** находится в боковой панели Image Editor и Text Editor. Для VIV **Full VIV** сохраняет архив целиком, **Loose PSH** — только выбранный пакет. Сохрани результат в `DATA` под исходным именем. При первой перезаписи исходника аддон создаёт `.bak`. Навигация, анимации и часть позиций элементов задаются в коде игры.
+
+Для HD-края кнопки открой `zperm.psh` и выбери **030 · crnr**. Импорт квадратного PNG больше 12×12 и до 512×512 через **Replace Artwork from File** создаёт **HD Corner (030 crnr)**. Нажми **Export HD Corner (.HUI)** и сохрани `DATA/ZPERM030.HUI`. В режиме HD порт сохраняет альфа-канал PNG и исходный размер края на экране.
+
+Для HD-картинок телевизоров открой пакет `zyVidNN.psh` из `ZZZFE.VIV` и выбери **Assembled Background**. Через **Replace Artwork from File** загрузи PNG с масштабом 2×, 3× или 4×. Можно использовать полный холст (например 1024×512) или только область телевизоров (640×336 для масштаба 2×). Нажми **Export HD TV Picture (.HTV)** и сохрани `DATA/ZYVIDNN.HTV`. Из полного холста записывается только игровая область телевизоров, без пересчёта пикселей. В игре плитки переключаются с прежней анимацией.

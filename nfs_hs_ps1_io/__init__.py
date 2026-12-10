@@ -3,10 +3,10 @@
 bl_info = {
     "name": "Need for Speed High Stakes PS1 GEO/VIV Import/Export",
     "author": "PolySoupList, DGIorio; Blender 5 compatibility updates",
-    "version": (1, 3, 15),
+    "version": (1, 3, 22),
     "blender": (3, 6, 0),
     "location": "File > Import/Export",
-    "description": "Import/export NFS High Stakes PS1 vehicles and import track geometry",
+    "description": "Edit NFS High Stakes PS1 vehicles, sky, menu artwork and fonts, and import tracks",
     "category": "Import-Export",
 }
 
@@ -15,6 +15,7 @@ from . import export_nfshs_ps1_models
 from . import import_nfshs_ps1_models
 from . import import_nfshs_ps1_tracks
 from . import import_nfshs_ps1_horizon
+from . import menu_assets
 from . import viv_workflow
 
 
@@ -25,9 +26,11 @@ def register():
     export_nfshs_ps1_models.register()
     create_flag_data_panel.register()
     viv_workflow.register()
+    menu_assets.register()
 
 
 def unregister():
+    menu_assets.unregister()
     viv_workflow.unregister()
     create_flag_data_panel.unregister()
     export_nfshs_ps1_models.unregister()

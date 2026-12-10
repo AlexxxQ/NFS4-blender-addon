@@ -20,15 +20,14 @@ def default_geo_matrix():
     return axis_conversion(from_forward='Z', from_up='Y', to_forward='-Y', to_up='Z').to_4x4()
 
 
-def read_bigf(path):
-    data = open(path, "rb").read()
+def bigf_directory(data):
     if len(data) < 16 or data[:4] != b"BIGF":
         raise ValueError("Unsupported VIV archive (expected BIGF)")
     count = struct.unpack_from(">I", data, 8)[0]
     table_end = struct.unpack_from(">I", data, 12)[0]
     if count > 10000 or table_end < 16 or table_end > len(data):
         raise ValueError("Invalid BIGF directory")
-    entries, pos = [], 16
+    pos = 16
     for _ in range(count):
         if pos + 8 > table_end:
             raise ValueError("Truncated BIGF directory")
@@ -39,9 +38,14 @@ def read_bigf(path):
         name = data[pos + 8:end].decode("ascii", "replace")
         if offset + size > len(data):
             raise ValueError("BIGF member extends past archive")
-        entries.append((name, data[offset:offset + size]))
+        yield name, offset, size, pos
         pos = end + 1
-    return data, entries
+
+
+def read_bigf(path):
+    with open(path, "rb") as stream:
+        data = stream.read()
+    return data, [(name, data[offset:offset + size]) for name, offset, size, _ in bigf_directory(data)]
 
 
 def write_bigf(entries):

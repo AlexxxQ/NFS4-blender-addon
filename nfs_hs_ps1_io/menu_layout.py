@@ -1,0 +1,118 @@
+"""Screen-space layouts used by the PS1 frontend's static backgrounds."""
+
+import re
+from collections import Counter
+
+import numpy as np
+
+
+WIDTH, HEIGHT = 512, 256
+MAIN_BANKS = frozenset(f"zmain{language}.psh" for language in range(6))
+TV_BANKS = frozenset(f"zyvid{picture:02d}.psh" for picture in range(31))
+TV_RECT = (163, 42, 320, 168)
+
+# DrawBackgroundImage(start, count, shapes, flip_axis) in frontend/common.
+_BACKGROUNDS = {
+    "zcars": (0, 28, 150),
+    "ztrack": (0, 28, 150),
+    "zinfo": (0, 33, 0),
+    "ztourn": (0, 34, 0),
+    "ztrophy": (0, 24, 0),
+    "zrec": (11, 27, 0),
+    "ztrnstd": (10, 29, 0),
+    "ztrnst1": (10, 29, 0),
+    "ztrnst3": (10, 29, 0),
+}
+
+# Ten animation frames per menu item, in the order used by femenudefs.cpp.
+_MAIN_BUTTONS = (
+    "One Player", "Two Player", "Trophy Room", "Options", "Single Race", "Hot Pursuit",
+    "Tournament", "Special Event", "Solo", "Duel", "Full Grid", "Beginner", "Intermediate",
+    "Expert", "Pink Slips", "Select", "Discard", "Continue", "Memory Card", "User",
+    "Credits", "Test Drive",
+)
+
+
+def background_layout(bank, sprite_count):
+    stem = bank.lower().removesuffix(".psh")
+    if bank.lower() in MAIN_BANKS:
+        layout = (2, 28, 0)
+    elif bank.lower() in TV_BANKS:
+        layout = (0, 16, 0)  # InitTV places these tiles by their PSH origins.
+    elif stem == "ztitle" or re.fullmatch(r"zttl[0-5]", stem):
+        layout = (0, 1, 0)  # DoTitleScreen draws its single full-screen texture.
+    else:
+        layout = _BACKGROUNDS.get(stem)
+    if layout is None:
+        return None
+    start, count, axis = layout
+    return (range(start, start + count), axis) if start + count <= sprite_count else None
+
+
+def sprite_labels(bank, tags, background_indices):
+    counts = Counter(tags)
+    is_main = bank.lower() in MAIN_BANKS
+    for index, tag in enumerate(tags):
+        label = f"{index:03d} · {tag or 'Unnamed'}"
+        if index in background_indices:
+            yield "TILES", label
+        elif is_main and 30 <= index < 250:
+            button, frame = divmod(index - 30, 10)
+            yield "ANIMATIONS", f"{_MAIN_BUTTONS[button]} / {frame + 1:02d} · {label}"
+        elif is_main and 250 <= index <= 266:
+            yield "WARNINGS", label
+        elif bank.lower() == "zperm.psh" and 12 <= index <= 29:
+            yield "CONTROLS", label
+        else:
+            yield ("SERIES" if counts[tag] > 1 else "SPRITES"), label
+
+
+def compose_background(tiles, mirror_axis):
+    """Return the composite and a map of crop rectangles when it can be split."""
+    canvas = np.zeros((HEIGHT, WIDTH, 4), dtype=np.float32)
+    coordinates = {}
+    coverage = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    editable = not mirror_axis
+    for index, x, y, rgba in tiles:
+        h, w = rgba.shape[:2]
+        if x < 0 or y < 0 or x + w > WIDTH or y + h > HEIGHT:
+            editable = False
+            continue
+        area = coverage[y:y + h, x:x + w]
+        if area.any():
+            editable = False
+        area[:] = True
+        coordinates[index] = (x, y, w, h)
+
+    if editable:
+        for index, x, y, rgba in tiles:
+            _, _, w, h = coordinates[index]
+            canvas[y:y + h, x:x + w] = rgba
+        return canvas, coordinates
+
+    # Menu primitives on the same ordering-table entry draw in reverse order.
+    for _, x, y, rgba in reversed(tiles):
+        h = rgba.shape[0]
+        if mirror_axis:
+            reflected_y = 2 * mirror_axis - (y + h) + 1
+            fade_top = max(0, 1 - abs(mirror_axis - reflected_y + 1) / 64)
+            fade_bottom = max(0, 1 - abs(mirror_axis - (reflected_y + h) + 1) / 64)
+            intensity = fade_top + (fade_bottom - fade_top) * (np.arange(h) + .5) / h
+            reflected = rgba[::-1].copy()
+            reflected[..., :3] *= intensity[:, None, None]
+            _draw_tile(canvas, x, reflected_y, reflected)
+        _draw_tile(canvas, x, y, rgba)
+    return canvas, {}
+
+
+def _draw_tile(canvas, x, y, pixels):
+    height, width = pixels.shape[:2]
+    left, top = max(x, 0), max(y, 0)
+    right, bottom = min(x + width, WIDTH), min(y + height, HEIGHT)
+    if left >= right or top >= bottom:
+        return
+    clipped = pixels[top - y:bottom - y, left - x:right - x]
+    region = canvas[top:bottom, left:right]
+    visible = clipped[..., 3] > 0
+    region[visible, :3] = clipped[visible, :3]
+    region[visible, 3] = 1
