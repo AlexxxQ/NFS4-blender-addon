@@ -1,6 +1,6 @@
 # NFS4 Blender Add-on
 
-Краткое руководство для версии **1.3.22** и Blender **5.1.2**. Установи ZIP через **Edit → Preferences → Add-ons → Install from Disk** и включи **Need for Speed High Stakes PS1 GEO/VIV Import/Export**.
+Краткое руководство для версии **1.3.26** и Blender **5.1.2**. Установи ZIP через **Edit → Preferences → Add-ons → Install from Disk** и включи **Need for Speed High Stakes PS1 GEO/VIV Import/Export**.
 
 ## Трассы и статики
 
@@ -81,3 +81,13 @@
 Для HD-края кнопки открой `zperm.psh` и выбери **030 · crnr**. Импорт квадратного PNG больше 12×12 и до 512×512 через **Replace Artwork from File** создаёт **HD Corner (030 crnr)**. Нажми **Export HD Corner (.HUI)** и сохрани `DATA/ZPERM030.HUI`. В режиме HD порт сохраняет альфа-канал PNG и исходный размер края на экране.
 
 Для HD-картинок телевизоров открой пакет `zyVidNN.psh` из `ZZZFE.VIV` и выбери **Assembled Background**. Через **Replace Artwork from File** загрузи PNG с масштабом 2×, 3× или 4×. Можно использовать полный холст (например 1024×512) или только область телевизоров (640×336 для масштаба 2×). Нажми **Export HD TV Picture (.HTV)** и сохрани `DATA/ZYVIDNN.HTV`. Из полного холста записывается только игровая область телевизоров, без пересчёта пикселей. В игре плитки переключаются с прежней анимацией.
+
+## HD-фоны Track Select, Records, Tournament и Race Info
+
+В каталоге меню выбери **ztrack.psh — Background**, нажми **Replace Artwork from File** и открой PNG 1024×512. Выбери созданный **HD Background** и нажми **Export HD Background (.HBG)**. Сохрани как ZTRACK.HBG в bin/DATA и включи HD в игре.
+
+Для **Records** выбери **zRec.psh — Background** и повтори те же действия. Экспортируй как ZREC.HBG в bin/DATA.
+
+Для **Tournament** и **Special Events** выбери **ztourn.psh — Background** и экспортируй **ZTOURN.HBG**. Для **Race Info** выбери **zInfo.psh — Background** и экспортируй **ZINFO.HBG**. Оба файла сохраняй в bin/DATA.
+
+Тем же способом можно заменить фон одиночного **Car Select** (zcars.psh → ZCARS.HBG), витрины **Trophy Room** (zTrophy.psh → ZTROPHY.HBG) и карточки трофея (zsti.psh → ZSTI.HBG). Оба раздела комнаты используют общие фоны.

@@ -151,7 +151,10 @@ def _import_words(source, data):
     return table
 
 
-def _render_background(images, indices, mirror_axis):
+def _render_background(images, indices, mirror_axis, bank):
+    if bank.lower() == "zsti.psh":
+        sprite = next(image for image in images if image.get("nfs_ui_index") == 0)
+        return menu_layout.compose_trophy_info_background(_read_pixels(sprite)), {}
     tiles = []
     for image in images:
         index = image.get("nfs_ui_index")
@@ -229,7 +232,7 @@ def _import_sprites(source, member, data, tv_sample=None):
     indices = ()
     if layout is not None:
         indices, mirror_axis = layout
-        pixels, rectangles = _render_background(images, indices, mirror_axis)
+        pixels, rectangles = _render_background(images, indices, mirror_axis, label)
         background = _make_image(f"{label} — Background", pixels, source, "BACKGROUND", bank=bank, member=member)
         _remember_background(background, _read_pixels(background), rectangles)
         catalog = background
@@ -578,6 +581,11 @@ def _replace_hd_image(context, destination, rgba, kind):
     _show(context, "IMAGE_EDITOR", image)
 
 
+def _supports_hd_background(image):
+    bank = (image.get("nfs_ui_member") or Path(image["nfs_ui_source"]).name).lower()
+    return bank in menu_layout.MAIN_BANKS or bank in {"ztrack.psh", "zrec.psh", "ztourn.psh", "zinfo.psh", "zcars.psh", "ztrophy.psh", "zsti.psh"}
+
+
 class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
     bl_idname = "nfs.replace_menu_image"
     bl_label = "Replace Artwork from File"
@@ -593,14 +601,12 @@ class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
         replacement = None
         try:
             kind = destination["nfs_ui_kind"]
-            if kind == "BACKGROUND_SAMPLE" or (kind == "BACKGROUND" and not destination.get("nfs_ui_rectangles")):
-                raise ValueError("This background is a preview. Edit the individual background tiles.")
             replacement = bpy.data.images.load(self.filepath, check_existing=False)
             width, height = replacement.size
             bank = destination.get("nfs_ui_member") or Path(destination["nfs_ui_source"]).name
             hd_kind = kind if kind in _HD_KINDS else None
             if (width, height) != tuple(destination.size):
-                if kind == "BACKGROUND" and bank.lower() in menu_layout.MAIN_BANKS:
+                if kind == "BACKGROUND" and _supports_hd_background(destination):
                     hd_kind = "HD_BACKGROUND"
                 elif kind == "BACKGROUND" and bank.lower() in menu_layout.TV_BANKS:
                     hd_kind = "HD_TV"
@@ -610,6 +616,8 @@ class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
             if hd_kind:
                 _replace_hd_image(context, destination, _read_pixels(replacement), hd_kind)
                 return {"FINISHED"}
+            if kind == "BACKGROUND_SAMPLE" or (kind == "BACKGROUND" and not destination.get("nfs_ui_rectangles")):
+                raise ValueError("This background is a preview. Edit the individual background tiles.")
             if kind == "SHADOW":
                 if not 0 < width <= 1024 or not 0 < height <= 1024:
                     raise ValueError("The HD shadow must fit within 1024 × 1024")
@@ -699,7 +707,7 @@ class NFS_OT_UpdateMenuBackground(Operator):
             for image in images:
                 if image.get("nfs_ui_index") in changes:
                     _set_pixels(image, changes[image["nfs_ui_index"]])
-            pixels, rectangles = _render_background(images, *layout)
+            pixels, rectangles = _render_background(images, *layout, label)
             _set_pixels(background, pixels)
             _remember_background(background, _read_pixels(background), rectangles)
         except ValueError as error:
@@ -727,7 +735,8 @@ class NFS_PT_MenuImage(Panel):
             self.layout.prop(catalog, "nfs_ui_group")
             self.layout.template_list(NFS_UL_BankImages.__name__, "", catalog, "nfs_ui_items",
                                       catalog, "nfs_ui_selection", rows=7)
-        if kind not in {"BACKGROUND", "BACKGROUND_SAMPLE"} or image.get("nfs_ui_rectangles"):
+        if (kind not in {"BACKGROUND", "BACKGROUND_SAMPLE"} or image.get("nfs_ui_rectangles")
+                or (kind == "BACKGROUND" and _supports_hd_background(image))):
             self.layout.operator(NFS_OT_ReplaceMenuImage.bl_idname).image_name = image.name
         if kind == "SPRITE":
             self.layout.prop(image, "nfs_ui_pivot")
@@ -738,7 +747,7 @@ class NFS_PT_MenuImage(Panel):
                 apply = self.layout.operator(NFS_OT_UpdateMenuBackground.bl_idname, text="Apply Background to Tiles")
                 apply.background = image.name
                 apply.apply_to_tiles = True
-            else:
+            elif not _supports_hd_background(image):
                 self.layout.label(text="Preview. Edit the background tiles.")
             self.layout.operator(NFS_OT_UpdateMenuBackground.bl_idname, text="Refresh from Tiles").background = image.name
         elif kind == "BACKGROUND_SAMPLE":

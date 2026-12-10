@@ -18,6 +18,7 @@ _BACKGROUNDS = {
     "zinfo": (0, 33, 0),
     "ztourn": (0, 34, 0),
     "ztrophy": (0, 24, 0),
+    "zsti": (0, 1, 0),
     "zrec": (11, 27, 0),
     "ztrnstd": (10, 29, 0),
     "ztrnst1": (10, 29, 0),
@@ -103,6 +104,19 @@ def compose_background(tiles, mirror_axis):
             _draw_tile(canvas, x, reflected_y, reflected)
         _draw_tile(canvas, x, y, rgba)
     return canvas, {}
+
+
+def compose_trophy_info_background(banner):
+    """Assemble the Trophy Info stripes with the gold trophy tint."""
+    canvas = np.zeros((HEIGHT, WIDTH, 4), dtype=np.float32)
+    canvas[..., 3] = 1
+    stripe = banner.copy()
+    stripe[..., :3] *= np.array([68, 62, 0], dtype=np.float32) / 128
+    for indices in (range(1, 30), range(34, 63)):
+        for index in indices:
+            if index % 3:
+                _draw_tile(canvas, 41 + index * 2, 0, stripe)
+    return canvas
 
 
 def _draw_tile(canvas, x, y, pixels):

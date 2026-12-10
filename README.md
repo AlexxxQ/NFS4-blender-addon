@@ -1,6 +1,6 @@
 # NFS4 Blender Add-on
 
-Аддон для автомобилей, трасс, горизонтов, меню и шрифтов Need for Speed High Stakes PS1. Версия 1.3.22 для Blender 5.1.2.
+Аддон для автомобилей, трасс, горизонтов, меню и шрифтов Need for Speed High Stakes PS1. Версия 1.3.26 для Blender 5.1.2.
 
 [Руководство по импорту, экспорту и настройкам](nfs_hs_ps1_io/README.md)
 
