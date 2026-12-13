@@ -46,8 +46,8 @@
 | --- | --- |
 | **Export geometry and UVs** | Записывает правки мешей и UV в HD GEO. Включай после изменений геометрии или UV. Скрытые в Edit Mode грани пропускаются. |
 | **Include edited 256x256 images in HD mode** | Принимает изменённые атласы 256×256 и увеличивает их до 512×512. Атласы 512×512 экспортируются без этого флага. |
-| **Only selected color** | Ограничивает HD-текстуру отмеченного материала одним цветом кузова. Ищи флаг в блоке **HD color restriction per material**, который появляется для материалов с подходящими HD-изображениями. Для палитровых материалов ограничение распространяется на тот же исходный PSH. |
-| **HD color for palette textures** | Задаёт цвет для отмеченных материалов. Выбери **Imported vehicle color** или конкретный **Color**. Для HD во всех цветах оставь **Only selected color** выключенным. |
+| **Only selected color** | Ограничивает HD-текстуру отмеченного материала одним цветом кузова. Ищи флаг в блоке **HD color restriction per material**, который появляется для материалов с подходящими HD-изображениями. Ограничение действует отдельно для каждого материала. Для палитровых материалов кузова оно включено по умолчанию. У BMW Z3 материал 17 можно оставить общим для всех цветов. |
+| **HD color for palette textures** | Задаёт цвет для отмеченных материалов. Выбери **Imported vehicle color** или конкретный **Color**. Для HD во всех цветах у отдельного материала выключи **Only selected color** в его строке. |
 | **Rear turn signal V offset (HD px)** | Для BMW Z3 H задаёт вертикальный сдвиг от материала 28 к 34, когда они используют общий HD-атлас. Положительные значения смещают UV вниз. Шаг 2 px, по умолчанию 20 px. |
 
 Экспортируй в отдельный VIV, затем установи его в `DATA` под именем исходного варианта машины. Порт читает HD-геометрию и PNG из архива, а режим PS1 использует исходные GEO и PSH.
@@ -91,3 +91,15 @@
 Для **Tournament** и **Special Events** выбери **ztourn.psh — Background** и экспортируй **ZTOURN.HBG**. Для **Race Info** выбери **zInfo.psh — Background** и экспортируй **ZINFO.HBG**. Оба файла сохраняй в bin/DATA.
 
 Тем же способом можно заменить фон одиночного **Car Select** (zcars.psh → ZCARS.HBG), витрины **Trophy Room** (zTrophy.psh → ZTROPHY.HBG) и карточки трофея (zsti.psh → ZSTI.HBG). Оба раздела комнаты используют общие фоны.
+
+Из `ZZZFE.VIV` также можно собрать и заменить фоны **Car Select для двух игроков** (`zcarsb.psh` → `ZCARSB.HBG`), **Audio** (`zAudio.psh` → `ZAUDIO.HBG`), **Display** (`zDsply.psh` → `ZDSPLY.HBG`), **Controller** (`zpctrl.psh` → `ZPCTRL.HBG`) и **User Name** (`zuser0.psh`–`zuser5.psh` → `ZUSER0.HBG`–`ZUSER5.HBG` по языку интерфейса). В `zcarsb.psh` один холст содержит оба окна игроков. Оставь прозрачными места, где должны быть видны изображения автомобилей с видеостены.
+
+### HD title font
+
+Import `ZTITLE.PFN`. Use **Replace Artwork from File** with a transparent 2x to 8x integer upscale of the 256 x 128 atlas. Keep glyphs in the same cells. Choose **Export HD Title Font (.HFT)** and save `ZTITLE.HFT` beside `ZTITLE.PFN` in DATA. The HD renderer uses the new atlas and the glyph metrics from the PFN.
+
+### Телевизор в гараже
+
+В `ZZZFE.VIV` выбери пакет машины, например `zzBMWZ1.psh` для BMW Z3 или `zzBMWZ2.psh` для режима двух игроков. **Assembled TV Picture** открывает цельное изображение в его исходном размере, без полей. Его можно сохранить через **Image → Save As**. Плитки доступны в **Background Tiles**, а **Refresh from Tiles** пересобирает картинку после их редактирования.
+
+Для HD-замены выбери **Assembled TV Picture → Replace Artwork from File** и загрузи PNG в 2×, 3× или 4× размере собранной картинки. Например, для `zzBMWZ1.psh` подойдёт 644×202, для `zzBMWZ2.psh` — 486×112. Нажми **Export HD TV Picture (.HTV)** и сохрани файл в `bin/DATA` под предложенным именем. В режиме HD игра применит замену на соответствующем экране.

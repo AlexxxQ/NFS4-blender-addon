@@ -10,10 +10,16 @@ WIDTH, HEIGHT = 512, 256
 MAIN_BANKS = frozenset(f"zmain{language}.psh" for language in range(6))
 TV_BANKS = frozenset(f"zyvid{picture:02d}.psh" for picture in range(31))
 TV_RECT = (163, 42, 320, 168)
+USER_BANKS = frozenset(f"zuser{language}.psh" for language in range(6))
+SPLIT_CAR_OFFSET = 105
 
 # DrawBackgroundImage(start, count, shapes, flip_axis) in frontend/common.
 _BACKGROUNDS = {
     "zcars": (0, 28, 150),
+    "zcarsb": (0, 12, 0),
+    "zaudio": (6, 32, 0),
+    "zdsply": (11, 32, 0),
+    "zpctrl": (10, 14, 0),
     "ztrack": (0, 28, 150),
     "zinfo": (0, 33, 0),
     "ztourn": (0, 34, 0),
@@ -34,10 +40,22 @@ _MAIN_BUTTONS = (
 )
 
 
+def garage_tv_tile_count(bank):
+    match = re.fullmatch(r"zz[a-z0-9]{4}([12])\.psh", bank.lower())
+    if match is None:
+        return 0
+    return 10 if match[1] == "1" else 5
+
+
 def background_layout(bank, sprite_count):
     stem = bank.lower().removesuffix(".psh")
-    if bank.lower() in MAIN_BANKS:
+    garage_tiles = garage_tv_tile_count(bank)
+    if garage_tiles:
+        layout = (0, garage_tiles, 0)
+    elif bank.lower() in MAIN_BANKS:
         layout = (2, 28, 0)
+    elif bank.lower() in USER_BANKS:
+        layout = (0, 32, 0)
     elif bank.lower() in TV_BANKS:
         layout = (0, 16, 0)  # InitTV places these tiles by their PSH origins.
     elif stem == "ztitle" or re.fullmatch(r"zttl[0-5]", stem):
@@ -106,6 +124,18 @@ def compose_background(tiles, mirror_axis):
     return canvas, {}
 
 
+def compose_garage_tv(tiles):
+    left = min(x for _, x, _, _ in tiles)
+    top = min(y for _, _, y, _ in tiles)
+    right = max(x + pixels.shape[1] for _, x, _, pixels in tiles)
+    bottom = max(y + pixels.shape[0] for _, _, y, pixels in tiles)
+    canvas = np.zeros((bottom - top, right - left, 4), dtype=np.float32)
+    # The ordering table draws tiles in reverse submission order.
+    for _, x, y, pixels in reversed(tiles):
+        _draw_tile(canvas, x - left, y - top, pixels)
+    return canvas
+
+
 def compose_trophy_info_background(banner):
     """Assemble the Trophy Info stripes with the gold trophy tint."""
     canvas = np.zeros((HEIGHT, WIDTH, 4), dtype=np.float32)
@@ -122,7 +152,8 @@ def compose_trophy_info_background(banner):
 def _draw_tile(canvas, x, y, pixels):
     height, width = pixels.shape[:2]
     left, top = max(x, 0), max(y, 0)
-    right, bottom = min(x + width, WIDTH), min(y + height, HEIGHT)
+    canvas_height, canvas_width = canvas.shape[:2]
+    right, bottom = min(x + width, canvas_width), min(y + height, canvas_height)
     if left >= right or top >= bottom:
         return
     clipped = pixels[top - y:bottom - y, left - x:right - x]

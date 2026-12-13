@@ -21,7 +21,7 @@ from .viv_workflow import bigf_directory
 
 
 _banks = []
-_HD_KINDS = {"HD_BACKGROUND", "HD_CORNER", "HD_TV"}
+_HD_KINDS = {"HD_BACKGROUND", "HD_CORNER", "HD_TV", "HD_GARAGE_TV", "HD_TITLE_FONT"}
 _CONTROL_ESCAPES = {code: f"\\u{code:04x}" for code in range(0x7F, 0xA0)}
 # The Blender file browser only applies glob entries that begin with an asterisk.
 _MENU_FILE_FILTER = ";".join((
@@ -162,6 +162,19 @@ def _render_background(images, indices, mirror_axis, bank):
             cx, cy = image.nfs_ui_pivot
             tiles.append((index, -cx, -cy, _read_pixels(image)))
     tiles.sort(key=lambda tile: tile[0])
+    if menu_layout.garage_tv_tile_count(bank):
+        return menu_layout.compose_garage_tv(tiles), {}
+    if bank.lower() == "zpctrl.psh":
+        # ScaleShapeExtended doubles each tile's width around its screen origin.
+        tiles = [(index, x, y, np.repeat(rgba, 2, axis=1)) for index, x, y, rgba in tiles]
+        # The foreground submits the last two tiles first, so they draw over the background.
+        pixels, _ = menu_layout.compose_background(sorted(tiles, key=lambda tile: (tile[0] < 22, tile[0])), 0)
+        return pixels, {}
+    if bank.lower() == "zcarsb.psh":
+        # The second player draws the same panel 105 pixels lower.
+        lower = [(index, x, y + menu_layout.SPLIT_CAR_OFFSET, rgba) for index, x, y, rgba in tiles]
+        pixels, _ = menu_layout.compose_background(lower + tiles, 0)
+        return pixels, {}
     return menu_layout.compose_background(tiles, mirror_axis)
 
 
@@ -233,10 +246,12 @@ def _import_sprites(source, member, data, tv_sample=None):
     if layout is not None:
         indices, mirror_axis = layout
         pixels, rectangles = _render_background(images, indices, mirror_axis, label)
-        background = _make_image(f"{label} — Background", pixels, source, "BACKGROUND", bank=bank, member=member)
+        garage_tv = menu_layout.garage_tv_tile_count(label) != 0
+        title = "TV Picture" if garage_tv else "Background"
+        background = _make_image(f"{label} — {title}", pixels, source, "BACKGROUND", bank=bank, member=member)
         _remember_background(background, _read_pixels(background), rectangles)
         catalog = background
-        _add_to_catalog(catalog, background, "BACKGROUND", "Assembled Background")
+        _add_to_catalog(catalog, background, "BACKGROUND", f"Assembled {title}")
         images.insert(0, background)
     else:
         catalog = images[0]
@@ -323,14 +338,16 @@ def _export_asset(asset, archive_output):
     kind = asset["nfs_ui_kind"]
     if kind in _HD_KINDS:
         width, height = asset.size
-        _check_hd_size(kind, width, height)
+        catalog = asset.get("nfs_ui_catalog")
+        _check_hd_size(kind, width, height, catalog.size if catalog is not None else None)
         pixels = _read_pixels(asset)
         if kind == "HD_TV" and width % menu_layout.WIDTH == 0:
             scale = width // menu_layout.WIDTH
             pixels = _crop(pixels, tuple(value * scale for value in menu_layout.TV_RECT))
         height, width = pixels.shape[:2]
         encoded = np.rint(np.clip(pixels, 0, 1) * 255).astype(np.uint8)
-        magic = {"HD_BACKGROUND": b"NFS4HBG1", "HD_CORNER": b"NFS4HUI1", "HD_TV": b"NFS4HTV1"}[kind]
+        magic = {"HD_BACKGROUND": b"NFS4HBG1", "HD_CORNER": b"NFS4HUI1", "HD_TV": b"NFS4HTV1",
+                 "HD_GARAGE_TV": b"NFS4HTV1", "HD_TITLE_FONT": b"NFS4HFT1"}[kind]
         return magic + struct.pack("<HH", width, height) + encoded.tobytes()
     source = Path(asset["nfs_ui_source"])
     data = source.read_bytes()
@@ -476,11 +493,13 @@ class NFS_OT_ExportMenuAssets(Operator, ExportHelper):
 
     def _output_name(self, asset):
         source = Path(asset["nfs_ui_source"])
+        if asset["nfs_ui_kind"] == "HD_TITLE_FONT":
+            return "ZTITLE.HFT"
         if asset["nfs_ui_kind"] == "HD_CORNER":
             return "ZPERM030.HUI"
-        if asset["nfs_ui_kind"] in {"HD_BACKGROUND", "HD_TV"}:
+        if asset["nfs_ui_kind"] in {"HD_BACKGROUND", "HD_TV", "HD_GARAGE_TV"}:
             bank = asset["nfs_ui_member"] or source.name
-            suffix = ".HTV" if asset["nfs_ui_kind"] == "HD_TV" else ".HBG"
+            suffix = ".HBG" if asset["nfs_ui_kind"] == "HD_BACKGROUND" else ".HTV"
             return Path(bank).stem.upper() + suffix
         if self.output == "PSH" and asset.get("nfs_ui_member"):
             return Path(asset["nfs_ui_member"]).name
@@ -546,7 +565,20 @@ class NFS_OT_ExportMenuAssets(Operator, ExportHelper):
         return {"FINISHED"}
 
 
-def _check_hd_size(kind, width, height):
+def _check_hd_size(kind, width, height, base_size=None):
+    if kind == "HD_GARAGE_TV":
+        if base_size is None:
+            raise ValueError("Reimport the car texture bank to enable HD artwork")
+        base_width, base_height = base_size
+        sizes = [(base_width * scale, base_height * scale) for scale in (2, 3, 4)]
+        if (width, height) not in sizes:
+            options = ", ".join(f"{w} × {h}" for w, h in sizes)
+            raise ValueError(f"Use one of these sizes for this TV picture: {options}")
+        return
+    if kind == "HD_TITLE_FONT":
+        if not (512 <= width <= 2048 and width % 256 == 0 and height * 2 == width):
+            raise ValueError("Use a 2× to 8× integer upscale of the 256 × 128 title atlas")
+        return
     if kind == "HD_CORNER":
         if not (12 < width <= 512 and width == height):
             raise ValueError("Use a square HD corner image between 13 × 13 and 512 × 512 pixels")
@@ -563,14 +595,14 @@ def _check_hd_size(kind, width, height):
 
 def _replace_hd_image(context, destination, rgba, kind):
     height, width = rgba.shape[:2]
-    _check_hd_size(kind, width, height)
     catalog = destination.get("nfs_ui_catalog")
     if catalog is None:
         raise ValueError("Reimport the texture bank to enable HD artwork")
+    _check_hd_size(kind, width, height, catalog.size)
     image = next((item.image for item in catalog.nfs_ui_items if item.image and
                   item.image.get("nfs_ui_kind") == kind), None)
     if image is None:
-        title = {"HD_BACKGROUND": "HD Background", "HD_CORNER": "HD Corner (030 crnr)", "HD_TV": "HD TV Picture"}[kind]
+        title = {"HD_BACKGROUND": "HD Background", "HD_CORNER": "HD Corner (030 crnr)", "HD_TV": "HD TV Picture", "HD_GARAGE_TV": "HD TV Picture"}[kind]
         image = _make_image(f"{catalog.name} — {title}", rgba, catalog["nfs_ui_source"], kind,
                             member=catalog["nfs_ui_member"], bank=catalog["nfs_ui_bank"])
         _add_to_catalog(catalog, image, "SPRITES" if kind == "HD_CORNER" else "BACKGROUND", title)
@@ -581,9 +613,16 @@ def _replace_hd_image(context, destination, rgba, kind):
     _show(context, "IMAGE_EDITOR", image)
 
 
+def _supports_garage_tv(image):
+    bank = image.get("nfs_ui_member") or Path(image["nfs_ui_source"]).name
+    return bool(menu_layout.garage_tv_tile_count(bank))
+
+
 def _supports_hd_background(image):
     bank = (image.get("nfs_ui_member") or Path(image["nfs_ui_source"]).name).lower()
-    return bank in menu_layout.MAIN_BANKS or bank in {"ztrack.psh", "zrec.psh", "ztourn.psh", "zinfo.psh", "zcars.psh", "ztrophy.psh", "zsti.psh"}
+    return (bank in menu_layout.MAIN_BANKS or bank in menu_layout.USER_BANKS or
+            bank in {"ztrack.psh", "zrec.psh", "ztourn.psh", "zinfo.psh", "zcars.psh", "ztrophy.psh",
+                     "zsti.psh", "zcarsb.psh", "zaudio.psh", "zdsply.psh", "zpctrl.psh"})
 
 
 class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
@@ -606,13 +645,29 @@ class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
             bank = destination.get("nfs_ui_member") or Path(destination["nfs_ui_source"]).name
             hd_kind = kind if kind in _HD_KINDS else None
             if (width, height) != tuple(destination.size):
-                if kind == "BACKGROUND" and _supports_hd_background(destination):
+                if kind == "FONT" and bank.casefold() == "ztitle.pfn":
+                    hd_kind = "HD_TITLE_FONT"
+                elif kind == "BACKGROUND" and _supports_garage_tv(destination):
+                    hd_kind = "HD_GARAGE_TV"
+                elif kind == "BACKGROUND" and _supports_hd_background(destination):
                     hd_kind = "HD_BACKGROUND"
                 elif kind == "BACKGROUND" and bank.lower() in menu_layout.TV_BANKS:
                     hd_kind = "HD_TV"
                 elif (kind == "SPRITE" and bank.lower() == "zperm.psh"
                       and destination.get("nfs_ui_index") == 30 and destination.get("nfs_ui_tag") == "crnr"):
                     hd_kind = "HD_CORNER"
+            if hd_kind == "HD_TITLE_FONT":
+                _check_hd_size(hd_kind, width, height)
+                source = destination["nfs_ui_source"]
+                image = destination
+                if kind != hd_kind:
+                    image = _make_image("ZTITLE — HD Atlas", _read_pixels(replacement), source, hd_kind)
+                else:
+                    if tuple(image.size) != (width, height):
+                        image.scale(width, height)
+                    _set_pixels(image, _read_pixels(replacement))
+                _show(context, "IMAGE_EDITOR", image)
+                return {"FINISHED"}
             if hd_kind:
                 _replace_hd_image(context, destination, _read_pixels(replacement), hd_kind)
                 return {"FINISHED"}
@@ -736,7 +791,7 @@ class NFS_PT_MenuImage(Panel):
             self.layout.template_list(NFS_UL_BankImages.__name__, "", catalog, "nfs_ui_items",
                                       catalog, "nfs_ui_selection", rows=7)
         if (kind not in {"BACKGROUND", "BACKGROUND_SAMPLE"} or image.get("nfs_ui_rectangles")
-                or (kind == "BACKGROUND" and _supports_hd_background(image))):
+                or (kind == "BACKGROUND" and (_supports_hd_background(image) or _supports_garage_tv(image)))):
             self.layout.operator(NFS_OT_ReplaceMenuImage.bl_idname).image_name = image.name
         if kind == "SPRITE":
             self.layout.prop(image, "nfs_ui_pivot")
@@ -747,13 +802,14 @@ class NFS_PT_MenuImage(Panel):
                 apply = self.layout.operator(NFS_OT_UpdateMenuBackground.bl_idname, text="Apply Background to Tiles")
                 apply.background = image.name
                 apply.apply_to_tiles = True
-            elif not _supports_hd_background(image):
+            elif not (_supports_hd_background(image) or _supports_garage_tv(image)):
                 self.layout.label(text="Preview. Edit the background tiles.")
             self.layout.operator(NFS_OT_UpdateMenuBackground.bl_idname, text="Refresh from Tiles").background = image.name
         elif kind == "BACKGROUND_SAMPLE":
             self.layout.label(text="TV artwork comes from zyVid00.psh.")
         label = {"HD_BACKGROUND": "Export HD Background (.HBG)", "HD_CORNER": "Export HD Corner (.HUI)",
-                 "HD_TV": "Export HD TV Picture (.HTV)"}
+                 "HD_TV": "Export HD TV Picture (.HTV)", "HD_GARAGE_TV": "Export HD TV Picture (.HTV)",
+                 "HD_TITLE_FONT": "Export HD Title Font (.HFT)"}
         self.layout.operator(NFS_OT_ExportMenuAssets.bl_idname, text=label.get(kind, "Export NFS Menu Asset"))
 
 

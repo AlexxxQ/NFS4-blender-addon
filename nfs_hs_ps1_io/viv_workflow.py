@@ -347,6 +347,22 @@ class ImportNFSVIV(Operator, ImportHelper):
         self.layout.prop(self, "level2_stripes")
 
 
+def _initialize_hd_color_options(collection, materials):
+    if collection.get("nfs_hd_independent_color"):
+        return
+    bmw_z3 = collection.get("nfs_viv_geo_member", "").lower() in {
+        "zzbmwz.geo", "zzbmwzh.geo", "zzbmwzs.geo",
+    }
+    for index, material in materials.items():
+        # Older scenes used one checkbox to restrict other materials in the same atlas.
+        # Give paint-dependent materials their own default and retain the BMW trim choice.
+        if index <= 18 and material.get("nfs_psh_palette_color") and not (bmw_z3 and index == 17):
+            material["nfs_hd_color_specific"] = True
+        elif "nfs_hd_color_specific" not in material:
+            material["nfs_hd_color_specific"] = False
+    collection["nfs_hd_independent_color"] = True
+
+
 class ExportNFSVIV(Operator, ExportHelper):
     bl_idname = "export_nfshsps1.viv"
     bl_label = "Export edited vehicle to VIV"
@@ -383,10 +399,7 @@ class ExportNFSVIV(Operator, ExportHelper):
         coll = context.collection
         if coll and coll.get("nfs_viv_source"):
             self.filepath = os.path.splitext(os.path.basename(coll["nfs_viv_source"]))[0] + "_edited.viv"
-            for material in _collection_materials(coll).values():
-                image = _replacement_image(material, True)
-                if image is not None and "nfs_hd_color_specific" not in material:
-                    material["nfs_hd_color_specific"] = False
+            _initialize_hd_color_options(coll, _collection_materials(coll))
         return ExportHelper.invoke(self, context, event)
 
     def execute(self, context):
@@ -397,6 +410,7 @@ class ExportNFSVIV(Operator, ExportHelper):
         source = coll["nfs_viv_source"]
         geo_member = coll["nfs_viv_geo_member"]
         materials = _collection_materials(coll)
+        _initialize_hd_color_options(coll, materials)
         rear_signal_pair = False
         if geo_member.lower() == "zzbmwzh.geo":
             signal_off = materials.get(28)
@@ -465,12 +479,6 @@ class ExportNFSVIV(Operator, ExportHelper):
             else:
                 target_color = int(self.hd_palette_color)
             has_color_specific_hd = False
-            restricted_palette_sources = set()
-            for material in materials.values():
-                source_file = material.get("nfs_psh_source_file")
-                if (material.get("nfs_hd_color_specific") and material.get("nfs_psh_palette_color")
-                        and source_file and source_file.lower() in hd_members):
-                    restricted_palette_sources.add(source_file.lower())
             for texture_index in range(len(hd_map)):
                 material = materials.get(texture_index)
                 source_file = material.get("nfs_psh_source_file") if material is not None else None
@@ -493,8 +501,9 @@ class ExportNFSVIV(Operator, ExportHelper):
                 if suffix in source_slots:
                     hd_map[texture_index] = source_slots[suffix]
                     hd_colors[texture_index] = 255
-                    restrict_to_color = material.get("nfs_hd_color_specific") or (
-                        material.get("nfs_psh_palette_color") and source_file.lower() in restricted_palette_sources)
+                    restrict_to_color = (
+                        self.hd_palette_color != "ALL" and material.get("nfs_hd_color_specific")
+                    )
                     if restrict_to_color:
                         has_color_specific_hd = True
                         if 0 <= target_color < 16:
@@ -552,7 +561,7 @@ class ExportNFSVIV(Operator, ExportHelper):
             if palette_materials:
                 box = self.layout.box()
                 box.label(text="HD color restriction per material")
-                box.label(text="For palette pages, the restriction follows the same PSH atlas")
+                box.label(text="Each material has its own restriction")
                 for index, material in palette_materials:
                     row = box.row(align=True)
                     row.label(text="%d — %s" % (index, material.name))
