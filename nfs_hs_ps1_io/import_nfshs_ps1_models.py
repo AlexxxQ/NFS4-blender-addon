@@ -59,6 +59,12 @@ CAR_PALETTE_TEXTURES = {
 	"pex2": "ext2", "pex3": "ext3", "pex4": "ext4", "pwhl": "whl ",
 }
 
+# The stock car loader shares these CLUTs with the corresponding intact panels.
+CAR_DAMAGE_PALETTE_SOURCES = {
+	"dhif": "frnt", "dhir": "rear", "dhis": "side", "dtp1": "top1",
+	"dtop": "top2", "dlof": "frnt", "dlor": "rear", "dlos": "side",
+}
+
 ACTIVE_CAR_TEXTURES = {}
 ACTIVE_CAR_SOURCE_FILES = {}
 ACTIVE_CAR_PALETTE_TEXTURES = set()
@@ -110,6 +116,8 @@ def read_psh_atlas(file_path, car_color=0, level2_stripes=False):
 	pixels = [0.0] * (width * height * 4)
 	shape_names = set()
 	stp_shape_names = set()
+	paint_shape_names = set()
+	color_row = (int(car_color) & 7) + (8 if level2_stripes else 0)
 	for name, offset in shape_records:
 		if not name or offset + 16 > len(data):
 			continue
@@ -136,13 +144,14 @@ def read_psh_atlas(file_path, car_color=0, level2_stripes=False):
 			next_offset = data[offset + 1] | (data[offset + 2] << 8) | (data[offset + 3] << 16)
 			palette_offset = offset + next_offset + 16
 			palette_size = 16 if depth == 4 else 256
-			if next_offset < 16 or palette_offset + palette_size * 2 > len(data):
-				continue
-			bank = palette_banks.get(name)
+			paint_source = CAR_DAMAGE_PALETTE_SOURCES.get(name, name)
+			bank = palette_banks.get(paint_source) if depth == 4 else None
 			if bank:
-				color_row = (int(car_color) & 7) + (8 if level2_stripes else 0)
 				palette_words = [entry[3] for entry in bank[color_row * 16:(color_row + 1) * 16]]
+				paint_shape_names.add(name)
 			else:
+				if next_offset < 16 or palette_offset + palette_size * 2 > len(data):
+					continue
 				palette_words = [struct.unpack_from("<H", data, palette_offset + color_index * 2)[0]
 					for color_index in range(palette_size)]
 			palette = []
@@ -187,6 +196,7 @@ def read_psh_atlas(file_path, car_color=0, level2_stripes=False):
 	image.pixels.foreach_set(pixels)
 	image.update()
 	image["nfs_ps1_stp_shapes"] = "|".join(sorted(stp_shape_names))
+	image["nfs_ps1_paint_shapes"] = "|".join(sorted(paint_shape_names))
 	image.pack()
 	return image, shape_names
 
@@ -221,6 +231,7 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False, hd_map=None):
 				if image is not None:
 					source_suffix = stem[-1:] if stem and stem[-1:] in source_slots else ""
 					image["nfs_psh_source_file"] = filename
+					paint_shapes = set(image["nfs_ps1_paint_shapes"].split("|"))
 					hd_path = path + ".hd.png"
 					if (not stripe_bank and (hd_map is None or source_slots.index(source_suffix) in hd_slots)
 							and os.path.isfile(hd_path)):
@@ -232,14 +243,12 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False, hd_map=None):
 							bpy.data.images.remove(image, do_unlink=True)
 							image = hd_image
 							image["nfs_psh_source_file"] = filename
-					texture_sources.append((source_suffix, image, shape_names, os.path.basename(filename)))
+					texture_sources.append((source_suffix, image, shape_names, paint_shapes, os.path.basename(filename)))
 	except OSError as error:
 		print("Could not scan companion PSH textures: %s" % error)
 
 	for texture_index, shape_name in enumerate(CAR_TEXTURE_NAMES):
 		name = shape_name.strip().lower()
-		if name == "dtp1":
-			name = "dtop"
 		if texture_index <= 18:
 			priority = (("d", "l", "h", "i", "g", "") if int(car_color) >= 8
 				else ("l", "d", "h", "i", "g", ""))
@@ -250,16 +259,21 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False, hd_map=None):
 		else:
 			priority = ("i", "h", "g", "l", "d", "")
 		for suffix in priority:
-			match = next(((image, source_file, names) for source_suffix, image, names, source_file in texture_sources if source_suffix == suffix and name in names), None)
-			if match is not None:
-				ACTIVE_CAR_TEXTURES[texture_index] = match[0]
-				ACTIVE_CAR_SOURCE_FILES[texture_index] = match[1]
-				if any(palette_name in match[2] and palette_texture.strip().lower() == name
-				       for palette_name, palette_texture in CAR_PALETTE_TEXTURES.items()):
-					ACTIVE_CAR_PALETTE_TEXTURES.add(texture_index)
-				if name in match[0].get("nfs_ps1_stp_shapes", "").split("|"):
-					ACTIVE_CAR_STP_TEXTURES.add(texture_index)
-				break
+			for source_suffix, image, names, paint_shapes, source_file in texture_sources:
+				if source_suffix != suffix:
+					continue
+				shape = "dtop" if name == "dtp1" and name not in names else name
+				if shape in names:
+					break
+			else:
+				continue
+			ACTIVE_CAR_TEXTURES[texture_index] = image
+			ACTIVE_CAR_SOURCE_FILES[texture_index] = source_file
+			if shape in paint_shapes:
+				ACTIVE_CAR_PALETTE_TEXTURES.add(texture_index)
+			if shape in image.get("nfs_ps1_stp_shapes", "").split("|"):
+				ACTIVE_CAR_STP_TEXTURES.add(texture_index)
+			break
 		if hd_map is not None and len(hd_map) >= 51:
 			slot = hd_map[texture_index]
 			color = hd_colors[texture_index]

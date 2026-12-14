@@ -93,7 +93,7 @@ def _image_png_payload(image):
 
 
 def _hd_png_payload(image):
-    if tuple(image.size) == (512, 512):
+    if tuple(image.size) in {(512, 512), (1024, 1024)}:
         return _image_png_payload(image)
     pixels = np.empty(256 * 256 * 4, dtype=np.float32)
     image.pixels.foreach_get(pixels)
@@ -136,7 +136,7 @@ def _replacement_image(material, include_256):
             continue
         image = node.image
         size = tuple(image.size)
-        if size == (512, 512) or (include_256 and size == (256, 256) and
+        if size in {(512, 512), (1024, 1024)} or (include_256 and size == (256, 256) and
                                   (image.is_dirty or not image.get("nfs_psh_source_file"))):
             return image
     return None
