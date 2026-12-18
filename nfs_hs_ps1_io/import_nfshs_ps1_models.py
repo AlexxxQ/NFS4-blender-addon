@@ -237,12 +237,12 @@ def load_car_textures(geo_path, car_color=0, level2_stripes=False, hd_map=None):
 							and os.path.isfile(hd_path)):
 						hd_image = bpy.data.images.load(hd_path, check_existing=True)
 						hd_image.name = os.path.basename(filename) + ".HD"
+						hd_image["nfs_psh_source_file"] = filename
 						hd_image.pack()
 						hd_sources[source_suffix] = (hd_image, filename)
 						if hd_map is None:
 							bpy.data.images.remove(image, do_unlink=True)
 							image = hd_image
-							image["nfs_psh_source_file"] = filename
 					texture_sources.append((source_suffix, image, shape_names, paint_shapes, os.path.basename(filename)))
 	except OSError as error:
 		print("Could not scan companion PSH textures: %s" % error)

@@ -1,17 +1,24 @@
-"""Import the static road mesh from a Need for Speed High Stakes PS1 track GRP."""
+"""Import a Need for Speed High Stakes PS1 track and its optional HD overlay."""
 
+import base64
 import os
 import math
+from pathlib import Path
 import struct
+from typing import NamedTuple
+import zlib
 from array import array
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion
 from bpy.types import Operator
 from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, axis_conversion, orientation_helper
 
 from . import import_nfshs_ps1_models as geo_import
+from . import track_override
+from .menu_assets import _set_pixels
 
 
 GROUP_HEADER_SIZE = 16
@@ -19,6 +26,15 @@ MAX_GROUPS = 100000
 TRACK_ATLAS_WIDTH = 4096
 TRACK_PAGE_HEIGHT = 256
 TRACK_ATLAS_HEIGHT = TRACK_PAGE_HEIGHT * 3
+
+
+class TrackArt(NamedTuple):
+    shapes: dict
+    rectangles: dict
+    native_image: bpy.types.Image | None
+    hd_image: bpy.types.Image | None
+    overlay: track_override.TrackOverride | None
+    materials: dict
 
 
 def _groups(data, offset, limit):
@@ -54,7 +70,7 @@ def _payload(data, group):
 	return offset + GROUP_HEADER_SIZE, offset + length
 
 
-def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
+def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor, skip_hidden=False):
 	chunk_children = _children(data, chunk_group)
 	geom_group = _first(chunk_children, 0x17)
 	if geom_group is None:
@@ -72,6 +88,7 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 	if vertex_bytes == 0 or vertex_bytes % 8:
 		return None
 	vertices = []
+	vertex_offsets = list(range(start, end, 8))
 	for pos in range(start, end, 8):
 		x, y, z, _light = struct.unpack_from('<4h', data, pos)
 		# Chunk centers are fixed-point game coordinates; vertices are local PS1 units.
@@ -79,7 +96,9 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 		                 (center[1] / 1024.0 + y) * scale_factor,
 		                 (center[2] / 1024.0 + z) * scale_factor))
 
-	faces, material_ids = [], []
+	faces, material_ids, face_records = [], [], []
+	face_ordinal = 0
+	has_primary_faces = False
 	quad_start, quad_end = _payload(data, quad_group) if quad_group else (0, 0)
 	quad_total = (quad_end - quad_start) // 6
 	counts = [0] * 6
@@ -87,6 +106,16 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 		meta_start, meta_end = _payload(data, meta_group)
 		if meta_end - meta_start >= 24:
 			counts = [data[meta_start + 12 + index * 2] for index in range(6)]
+
+	def append_face(face, material, offset):
+		nonlocal face_ordinal, has_primary_faces
+		if max(face) < len(vertices):
+			has_primary_faces = True
+			if not (skip_hidden and material < 0):
+				faces.append(face)
+				material_ids.append(max(0, material))
+				face_records.append((face_ordinal, offset))
+		face_ordinal += 1
 
 	def append_direct_quads(quad_data, quad_count, vertex_offset=0):
 		if quad_data is None or quad_count <= 0:
@@ -96,9 +125,7 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 		for q in range(min(quad_count, available)):
 			mat, a, b, c, d = struct.unpack_from('<h4B', data, qstart + q * 6)
 			face = tuple(vertex_offset + value for value in (b, a, d, c))
-			if max(face) < len(vertices):
-				faces.append(face)
-				material_ids.append(max(0, mat))
+			append_face(face, mat, qstart + q * 6)
 	# The game's high-detail draw path uses strips and the final high-detail quad set.
 	if strip_group is not None:
 		pos, strip_end = _payload(data, strip_group)
@@ -112,9 +139,7 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 			for q in range(count):
 				mat = struct.unpack_from('<h', data, pos + 4 + q * 2)[0]
 				quad = (top + q, top + q + 1, bottom + q + 1, bottom + q)
-				if max(quad) < len(vertices):
-					faces.append(quad)
-					material_ids.append(max(0, mat))
+				append_face(quad, mat, pos + 4 + q * 2)
 			pos += size
 
 	# In the game, direct high-resolution faces follow all lower-resolution sets.
@@ -127,11 +152,9 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 		for q in range(high_count):
 			mat, a, b, c, d = struct.unpack_from('<h4B', data, pos + q * 6)
 			face = (b, a, d, c)
-			if max(face) < len(vertices):
-				faces.append(face)
-				material_ids.append(max(0, mat))
+			append_face(face, mat, pos + q * 6)
 
-	if not faces:
+	if not has_primary_faces:
 		low_strip_group = _first(geom_children, 0x25)
 		if low_strip_group is not None:
 			pos, strip_end = _payload(data, low_strip_group)
@@ -145,9 +168,11 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 				for q in range(count):
 					mat = struct.unpack_from('<h', data, pos + 4 + q * 2)[0]
 					face = (top + q, top + q + 1, bottom + q + 1, bottom + q)
-					if max(face) < len(vertices):
+					# The low-detail strip has no corresponding HD face ordinal.
+					if max(face) < len(vertices) and not (skip_hidden and mat < 0):
 						faces.append(face)
 						material_ids.append(max(0, mat))
+						face_records.append((None, pos + 4 + q * 2))
 				pos += size
 
 	# Chunk-local object polygons use their own vertex and quad groups.
@@ -157,6 +182,7 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 		if (obj_end - obj_start) % 8 == 0:
 			vertex_offset = len(vertices)
 			for pos in range(obj_start, obj_end, 8):
+				vertex_offsets.append(pos)
 				x, y, z, _light = struct.unpack_from('<4h', data, pos)
 				vertices.append(((center[0] / 1024.0 + x) * scale_factor,
 				                 (center[1] / 1024.0 + y) * scale_factor,
@@ -166,7 +192,7 @@ def _decode_geometry(data, chunk_group, chunk_index, center, scale_factor):
 
 	if not faces:
 		return None
-	return vertices, faces, material_ids
+	return vertices, faces, material_ids, vertex_offsets, face_records
 
 
 def _read_material_shapes(data, root_groups):
@@ -327,7 +353,7 @@ def _read_shape_rects(psh_path):
 
 
 
-def _read_object_definitions(data, persistent_groups, scale_factor):
+def _read_object_definitions(data, persistent_groups, scale_factor, skip_hidden=False):
 	"""Read reusable static meshes from the track's persistent object table."""
 	definitions_group = _first(persistent_groups, 8)
 	offsets_group = _first(persistent_groups, 0x26)
@@ -361,18 +387,21 @@ def _read_object_definitions(data, persistent_groups, scale_factor):
 			x, y, z, _light = struct.unpack_from('<4h', data, vertices_start + vertex_index * 8)
 			vertices.append((x * scale_factor, y * scale_factor, z * scale_factor))
 
-		faces, material_ids = [], []
+		faces, material_ids, face_records = [], [], []
 		for quad_index in range(quad_count):
 			material_id, a, b, c, d = struct.unpack_from('<h4B', data, quads_start + quad_index * 6)
 			face = (b, a, d, c)
-			if max(face) < len(vertices):
+			if max(face) < len(vertices) and not (skip_hidden and material_id < 0):
 				faces.append(face)
 				material_ids.append(max(0, material_id))
+				face_records.append((quad_index, quads_start + quad_index * 6))
 		definitions.append({
 			'id': object_id,
 			'vertices': vertices,
 			'faces': faces,
 			'material_ids': material_ids,
+			'vertex_offsets': range(vertices_start, quads_start, 8),
+			'face_records': face_records,
 		})
 	return definitions
 
@@ -396,6 +425,7 @@ def _iter_instance_records(data, group):
 			continue
 		x, y, z = struct.unpack_from('<3i', data, pos + 8)
 		record = {
+			'offset': pos,
 			'type': instance_type,
 			'definition_index': definition_index,
 			'flags': flags,
@@ -427,45 +457,114 @@ def _iter_instance_records(data, group):
 		pos += size
 
 
-def _apply_track_materials(mesh, material_ids, material_shapes, shape_rects, track_image, material_cache):
-	material_slots = {}
-	for material_id in sorted(set(material_ids)):
-		material_slots[material_id] = len(mesh.materials)
-		if material_id not in material_cache:
-			shape_index = material_shapes.get(material_id, (-1, 0))[0]
-			material_cache[material_id] = _make_track_material(
-				'Track material %02d (shape %d)' % (material_id, shape_index), track_image)
-		mesh.materials.append(material_cache[material_id])
-	for face_index, material_id in enumerate(material_ids):
-		mesh.polygons[face_index].material_index = material_slots[material_id]
-	if not track_image:
-		return
-	uv_layer = mesh.uv_layers.new(name='NFS PS1 atlas UV')
-	for face_index, material_id in enumerate(material_ids):
-		shape_index, uv_flags = material_shapes.get(material_id, (-1, 0))
-		rect = shape_rects.get(shape_index)
-		if rect:
-			x, y, width, height = rect
-			u0, u1 = x / TRACK_ATLAS_WIDTH, (x + width) / TRACK_ATLAS_WIDTH
-			v0, v1 = 1.0 - (y + height) / TRACK_ATLAS_HEIGHT, 1.0 - y / TRACK_ATLAS_HEIGHT
-			pmx_uvs = ((u0, v1), (u1, v1), (u0, v0), (u1, v0))
-		else:
-			pmx_uvs = ((0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0))
-		pmx_uvs = _transform_shape_uvs(pmx_uvs, uv_flags)
-		uvs = (pmx_uvs[0], pmx_uvs[1], pmx_uvs[3], pmx_uvs[2])
-		polygon = mesh.polygons[face_index]
-		for loop_index, uv in zip(polygon.loop_indices, uvs):
-			uv_layer.data[loop_index].uv = uv
+def _shape_uvs(rect, uv_flags):
+    x, y, width, height = rect or (0, 0, TRACK_ATLAS_WIDTH, TRACK_ATLAS_HEIGHT)
+    u0, u1 = x / TRACK_ATLAS_WIDTH, (x + width) / TRACK_ATLAS_WIDTH
+    v0, v1 = 1 - (y + height) / TRACK_ATLAS_HEIGHT, 1 - y / TRACK_ATLAS_HEIGHT
+    return _transform_shape_uvs(((u0, v1), (u1, v1), (u0, v0), (u1, v0)), uv_flags)
 
 
-def _create_static_instances(context, data, track_name, root_groups, chunk_groups,
-                             material_shapes, shape_rects, track_image,
-                             material_cache, scale_factor, axis_matrix):
+def _face_corners(face, flipped=False, triangulated=False):
+    if not (flipped or triangulated) and len(set(face)) == 4:
+        return ((0, 1, 2, 3),)
+    # PS1 stores triangles as quads with a repeated vertex. Blender needs
+    # the surviving triangle, including the UV from its particular corner.
+    halves = ((0, 1, 2), (0, 2, 3)) if flipped else ((0, 1, 3), (1, 2, 3))
+    return tuple(half for half in halves if len({face[i] for i in half}) == 3)
+
+
+def _create_track_mesh(name, vertices, faces, material_ids, records, owner, art):
+    material_shapes, shape_rects, track_image, hd_image, overlay, material_cache = art
+    polygons, surface_uvs = [], []
+    surface_normals = []
+    triangle_uvs = {}
+    welds = overlay.welds.get(owner, {}) if overlay else {}
+    remap = None
+    if welds:
+        if max(welds) >= len(vertices):
+            raise ValueError(f'{name}: TRH vertex weld is out of range.')
+        indices = {index: new for new, index in enumerate(i for i in range(len(vertices)) if i not in welds)}
+        remap = [indices[welds.get(index, index)] for index in range(len(vertices))]
+        vertices = [vertices[index] for index in indices]
+    for face, material_id, (ordinal, _) in zip(faces, material_ids, records):
+        shape, uv_flags = material_shapes.get(material_id, (-1, 0))
+        default = overlay.defaults[material_id] if overlay and material_id < len(overlay.defaults) else None
+        words = default
+        flipped = False
+        triangulated = False
+        replaced_uv = False
+        normal = None
+        if overlay and ordinal is not None:
+            key = (owner << 16) | ordinal
+            override = overlay.faces.get(key)
+            if override and (override[0] & ~track_override.FACE_FLAGS) == material_id:
+                flipped = bool(override[0] & track_override.FLIP_DIAGONAL)
+                triangulated = bool(override[0] & track_override.TRIANGULATED)
+                if not override[0] & track_override.KEEP_SOURCE_UV:
+                    words = override[1]
+                    replaced_uv = True
+                normal = overlay.normals.get(key)
+        image = hd_image if hd_image and words is not None else track_image
+        uv = track_override.from_words(words) if image == hd_image and hd_image else _shape_uvs(shape_rects.get(shape), uv_flags)
+        uv = (uv[0], uv[1], uv[3], uv[2])
+        if remap is not None:
+            face = tuple(remap[index] for index in face)
+        parts = _face_corners(face, flipped, triangulated)
+        if hd_image and replaced_uv and len(parts) == 1 and len(parts[0]) == 3:
+            # Keep the fourth encoded UV for an exact TRH round trip.
+            triangle_uvs[str(ordinal)] = (material_id, *words)
+        for corners in parts:
+            polygons.append(tuple(face[i] for i in corners))
+            surface_uvs.append((material_id, image, tuple(uv[i] for i in corners)))
+            surface_normals.append((normal, corners))
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(vertices, [], polygons)
+    mesh.update()
+    if overlay:
+        mesh['nfs_track_trh_vertex_order'] = True
+    if remap is not None:
+        mesh['nfs_track_weld_map'] = remap
+    if triangle_uvs:
+        mesh['nfs_track_triangle_uvs'] = triangle_uvs
+    slots = {}
+    keys = {(material_id, image) for material_id, image, _ in surface_uvs}
+    for key in sorted(keys, key=lambda item: (item[0], hd_image is not None and item[1] == hd_image)):
+        if key not in material_cache:
+            material_id, image = key
+            shape = material_shapes.get(material_id, (-1, 0))[0]
+            material = _make_track_material(f'Track material {material_id:02d} (shape {shape})', image)
+            material['nfs_track_material_id'] = material_id
+            material_cache[key] = material
+        slots[key] = len(mesh.materials)
+        mesh.materials.append(material_cache[key])
+    layer = mesh.uv_layers.new(name='NFS PS1 atlas UV') if track_image or hd_image else None
+    for polygon, (material_id, image, uv) in zip(mesh.polygons, surface_uvs):
+        polygon.material_index = slots[(material_id, image)]
+        if layer is not None:
+            for loop_index, value in zip(polygon.loop_indices, uv):
+                layer.data[loop_index].uv = value
+    if any(normal is not None for normal, _ in surface_normals):
+        split_normals = [(0.0, 0.0, 0.0)] * len(mesh.loops)
+        for polygon, (normal, corners) in zip(mesh.polygons, surface_normals):
+            if normal is None:
+                continue
+            smooth, values = normal
+            polygon.use_smooth = bool(smooth)
+            for loop, corner in zip(polygon.loop_indices, corners):
+                offset = (0, 1, 3, 2)[corner] * 3
+                split_normals[loop] = tuple(value / 32767 for value in values[offset:offset+3])
+        mesh.normals_split_custom_set(split_normals)
+    return mesh
+
+
+def _create_static_instances(collection_root, data, track_name, root_groups, chunk_groups,
+                             art, scale_factor, axis_matrix):
     """Create linked Blender objects for track-owned static object instances."""
     persistent = _first(root_groups, 0x21)
     persistent_groups = _children(data, persistent) if persistent else []
     midground_records = list(_iter_instance_records(data, _first(persistent_groups, 0x24)))
-    definitions = _read_object_definitions(data, persistent_groups, scale_factor)
+    definitions = _read_object_definitions(data, persistent_groups, scale_factor, skip_hidden=art.overlay is not None)
     if not definitions:
         return 0
 
@@ -476,7 +575,7 @@ def _create_static_instances(context, data, track_name, root_groups, chunk_group
     def get_collection(key, label):
         if key not in collections:
             collection = bpy.data.collections.new('NFS HS PS1 %s %s' % (label, track_name))
-            context.scene.collection.children.link(collection)
+            collection_root.children.link(collection)
             collections[key] = collection
         return collections[key]
 
@@ -486,11 +585,9 @@ def _create_static_instances(context, data, track_name, root_groups, chunk_group
         definition = definitions[definition_index]
         if definition is None or not definition['faces']:
             return None
-        mesh = bpy.data.meshes.new('TrackStaticDef_%03d_Mesh' % definition_index)
-        mesh.from_pydata(definition['vertices'], [], definition['faces'])
-        mesh.update()
-        _apply_track_materials(mesh, definition['material_ids'], material_shapes,
-                               shape_rects, track_image, material_cache)
+        mesh = _create_track_mesh(f'TrackStaticDef_{definition_index:03d}_Mesh',
+                                  definition['vertices'], definition['faces'], definition['material_ids'],
+                                  definition['face_records'], 0x8000 | definition_index, art)
         mesh_cache[definition_index] = mesh
         return mesh
 
@@ -517,6 +614,7 @@ def _create_static_instances(context, data, track_name, root_groups, chunk_group
             obj['nfs_definition_index'] = definition_index
             obj['nfs_definition_id'] = definition['id']
             obj['nfs_instance_type'] = record['type']
+            obj['nfs_track_instance_offset'] = record['offset']
             if chunk_index is not None:
                 obj['nfs_track_chunk'] = chunk_index
             if special:
@@ -554,10 +652,34 @@ def _make_track_material(name, image=None):
 	return material
 
 
+def _read_hd_atlas(name, overlay):
+    if not overlay.width:
+        return None
+    data = np.frombuffer(overlay.pixels, dtype=np.uint8).reshape(overlay.height, overlay.width, 4)
+    rgba = data.astype(np.float32)
+    alpha = rgba[:, :, 3:4]
+    np.divide(rgba[:, :, :3], alpha, out=rgba[:, :, :3], where=alpha != 0)
+    alpha /= 255
+    np.clip(rgba, 0, 1, out=rgba)
+    image = bpy.data.images.new(f'{name} HD Atlas', overlay.width, overlay.height, alpha=True)
+    _set_pixels(image, rgba)
+    return image
+
+
 def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
-				 global_matrix=None, import_statics=True):
-	with open(filepath, 'rb') as stream:
-		data = stream.read()
+				 global_matrix=None, import_statics=True, source_grp=''):
+	path = Path(filepath)
+	is_trh = path.suffix.casefold() == '.trh'
+	source = path
+	if is_trh:
+		source = Path(bpy.path.abspath(source_grp)) if source_grp else path.with_suffix('.GRP')
+	if is_trh and not source.is_file():
+		raise ValueError(f'{path.name}: place its original GRP next to it or select Source GRP.')
+	data = source.read_bytes()
+	overlay = track_override.read_overlay(path, data) if is_trh else None
+	source_crc = zlib.crc32(data) if overlay else None
+	if overlay and overlay.geometry:
+		data = overlay.geometry
 	if len(data) < GROUP_HEADER_SIZE:
 		raise ValueError('Файл слишком мал для группы данных PS1.')
 	root_type, root_length, _root_dummy, _root_count = struct.unpack_from('<4i', data, 0)
@@ -577,45 +699,52 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 		for pos in range(start, end - 11, 12):
 			centers.append(struct.unpack_from('<3i', data, pos))
 
-	track_name = os.path.splitext(os.path.basename(filepath))[0]
-	psh_path = os.path.join(os.path.dirname(filepath), track_name + '0.PSH')
-	track_image = None
+	track_name = source.stem
+	psh_path = str(source.with_name(track_name + '0.PSH'))
 	track_image = _read_track_psh_atlas(psh_path)
+	hd_image = _read_hd_atlas(track_name, overlay) if overlay else None
 	shape_rects = _read_shape_rects(psh_path)
 	material_shapes = _read_material_shapes(data, root_children)
-	collection = bpy.data.collections.new('NFS HS PS1 Track ' + track_name)
+	collection = bpy.data.collections.new('NFS HS PS1 Track ' + track_name + (' (TRH)' if overlay else ''))
+	collection['nfs_track_source'] = str(source.resolve())
+	collection['nfs_track_scale'] = scale_factor
+	axis_matrix = global_matrix if global_matrix is not None else Matrix.Identity(4)
+	collection['nfs_track_axes'] = [value for row in axis_matrix for value in row]
+	if hd_image is not None or track_image is not None:
+		collection['nfs_track_atlas'] = hd_image or track_image
+	if hd_image and track_image:
+		collection['nfs_track_native_image'] = track_image
+	if overlay:
+		collection['nfs_track_trh'] = str(path.resolve())
+		collection['nfs_track_source_crc'] = str(source_crc)
+		if overlay.geometry:
+			collection['nfs_track_imported_geometry'] = base64.b64encode(zlib.compress(overlay.geometry)).decode('ascii')
 	if clear_scene:
 		for scene_collection in list(context.scene.collection.children):
 			context.scene.collection.children.unlink(scene_collection)
 	context.scene.collection.children.link(collection)
 	objects_created = 0
-	material_cache = {}
+	art = TrackArt(material_shapes, shape_rects, track_image, hd_image, overlay, {})
 	for chunk_index, chunk_group in enumerate(chunk_groups):
 		center = centers[chunk_index] if chunk_index < len(centers) else (0, 0, 0)
-		decoded = _decode_geometry(data, chunk_group, chunk_index, center, scale_factor)
+		decoded = _decode_geometry(data, chunk_group, chunk_index, center, scale_factor, skip_hidden=is_trh)
 		if decoded is None:
 			continue
-		vertices, faces, material_ids = decoded
-		mesh = bpy.data.meshes.new('TrackChunk_%03d_Mesh' % chunk_index)
-		mesh.from_pydata(vertices, [], faces)
-		mesh.update()
+		vertices, faces, material_ids, _, face_records = decoded
+		mesh = _create_track_mesh(f'TrackChunk_{chunk_index:03d}_Mesh', vertices, faces, material_ids, face_records, chunk_index, art)
 		obj = bpy.data.objects.new('TrackChunk_%03d' % chunk_index, mesh)
+		obj['nfs_track_chunk'] = chunk_index
 		collection.objects.link(obj)
 		if global_matrix is not None:
 			obj.matrix_world = global_matrix
-		_apply_track_materials(mesh, material_ids, material_shapes, shape_rects,
-							track_image, material_cache)
 		objects_created += 1
 	if objects_created == 0:
 		bpy.data.collections.remove(collection)
 		raise ValueError('Чанки найдены, но дорожные полигоны не распознаны. Формат этой трассы требует дополнительного разбора.')
 	static_count = 0
 	if import_statics:
-		axis_matrix = global_matrix if global_matrix is not None else Matrix.Identity(4)
 		static_count = _create_static_instances(
-			context, data, track_name, root_children, chunk_groups,
-			material_shapes, shape_rects, track_image, material_cache,
-			scale_factor, axis_matrix)
+			collection, data, track_name, root_children, chunk_groups, art, scale_factor, axis_matrix)
 	return collection, objects_created, static_count
 
 
@@ -626,7 +755,9 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 	bl_options = {'REGISTER', 'UNDO'}
 
 	filename_ext = '.grp'
-	filter_glob: StringProperty(default='*.grp', options={'HIDDEN'})
+	filter_glob: StringProperty(default='*.grp;*.trh', options={'HIDDEN'})
+	source_grp: StringProperty(name='Source GRP', subtype='FILE_PATH',
+		description='Original GRP for a TRH stored outside its DATA folder. Leave empty to use the adjacent GRP')
 	clear_scene: BoolProperty(name='Clear Scene', default=True)
 	import_statics: BoolProperty(name='Import Static Objects', description='Import signs, lamps, roadside props, and other track object instances', default=True)
 	scale_factor: FloatProperty(name='Scale', description='Scales the PS1 track world coordinates', default=0.01, min=0.0001, max=1.0)
@@ -647,6 +778,7 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 				self.scale_factor,
 				global_matrix,
 				self.import_statics,
+				self.source_grp,
 			)
 		except Exception as error:
 			self.report({'ERROR'}, str(error))
@@ -654,9 +786,18 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 		self.report({'INFO'}, 'Imported %d track chunks and %d static instances into %s' % (count, static_count, collection.name))
 		return {'FINISHED'}
 
+	def draw(self, context):
+		layout = self.layout
+		layout.prop(self, 'clear_scene')
+		layout.prop(self, 'import_statics')
+		layout.prop(self, 'scale_factor')
+		layout.prop(self, 'axis_forward')
+		layout.prop(self, 'axis_up')
+		layout.prop(self, 'source_grp')
+
 
 def menu_import(self, context):
-	self.layout.operator(IMPORT_OT_nfshs_ps1_track.bl_idname, text='NFS High Stakes PS1 Track (.grp)')
+	self.layout.operator(IMPORT_OT_nfshs_ps1_track.bl_idname, text='NFS High Stakes PS1 Track (.GRP, .TRH)')
 
 
 def register():

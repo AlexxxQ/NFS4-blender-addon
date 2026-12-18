@@ -128,17 +128,30 @@ def _collection_materials(collection):
     return materials
 
 
-def _replacement_image(material, include_256):
-    if material is None or not material.use_nodes:
+def _atlas_texture_node(material):
+    if material is None or not material.use_nodes or material.node_tree is None:
         return None
-    for node in material.node_tree.nodes:
-        if node.type != "TEX_IMAGE" or node.image is None:
-            continue
-        image = node.image
-        size = tuple(image.size)
-        if size in {(512, 512), (1024, 1024)} or (include_256 and size == (256, 256) and
-                                  (image.is_dirty or not image.get("nfs_psh_source_file"))):
-            return image
+    nodes = material.node_tree.nodes
+    for node in nodes:
+        if node.type == "BSDF_PRINCIPLED":
+            for link in node.inputs["Base Color"].links:
+                if link.from_node.type == "TEX_IMAGE":
+                    return link.from_node
+    for node in nodes:
+        if node.type == "TEX_IMAGE" and node.label == "NFS PS1 texture page":
+            return node
+    return next((node for node in nodes if node.type == "TEX_IMAGE" and node.image is not None), None)
+
+
+def _replacement_image(material, include_256):
+    node = _atlas_texture_node(material)
+    if node is None or node.image is None:
+        return None
+    image = node.image
+    size = tuple(image.size)
+    if size in {(512, 512), (1024, 1024)} or (include_256 and size == (256, 256) and
+                              (image.is_dirty or not image.get("nfs_psh_source_file"))):
+        return image
     return None
 
 
@@ -157,26 +170,38 @@ def _stock_psh_image(material, source_file):
     return None
 
 
-def _image_for_psh(name, materials, include_256):
-    """Find the edited atlas even when the user replaced the imported image datablock."""
-    basename = os.path.basename(name)
-    selected = None
-    selected_index = None
+def _psh_name(material):
+    return os.path.basename(material.get("nfs_psh_source_file", "")).lower()
+
+
+def _imported_atlas(image, psh_name):
+    if image.is_dirty:
+        return False
+    if os.path.basename(image.get("nfs_psh_source_file", "")).lower() == psh_name:
+        return True
+    # Older saved scenes kept the packed HD image but lacked its source property.
+    return (image.packed_file is not None
+            and os.path.basename(image.filepath.replace("\\", "/")).lower() == psh_name + ".hd.png"
+            and (image.name.lower() == psh_name + ".hd" or image.name.lower().startswith(psh_name + ".hd.")))
+
+
+def _atlas_candidates(collection, materials, include_256):
+    groups = {}
+    images = {}
+    previous_atlases = collection.get("nfs_viv_shared_atlases", {})
     for texture_index, material in materials.items():
-        if material.get("nfs_psh_source_file") != basename:
-            continue
         image = _replacement_image(material, include_256)
         if image is None:
             continue
-        if selected is not None and image != selected:
-            raise ValueError(
-                "%s: materials %d and %d use different HD images (%s and %s). "
-                "Assign the same combined atlas image to both materials."
-                % (basename, selected_index, texture_index, selected.name, image.name)
-            )
-        selected = image
-        selected_index = texture_index
-    return selected
+        images[texture_index] = image
+        psh = _psh_name(material)
+        if psh:
+            imported, edited = groups.setdefault(psh, ({}, {}))
+            previous = previous_atlases.get(psh)
+            unchanged = (image == previous and not image.is_dirty) or _imported_atlas(image, psh)
+            candidates = imported if unchanged else edited
+            candidates.setdefault(image, texture_index)
+    return groups, images
 
 
 def vehicle_geos(entries):
@@ -411,16 +436,36 @@ class ExportNFSVIV(Operator, ExportHelper):
         geo_member = coll["nfs_viv_geo_member"]
         materials = _collection_materials(coll)
         _initialize_hd_color_options(coll, materials)
-        rear_signal_pair = False
-        if geo_member.lower() == "zzbmwzh.geo":
-            signal_off = materials.get(28)
-            signal_on = materials.get(34)
-            signal_image = _replacement_image(signal_off, self.export_psh_edits)
-            rear_signal_pair = (signal_image is not None
-                                and signal_image == _replacement_image(signal_on, self.export_psh_edits)
-                                and bool(signal_off.get("nfs_psh_source_file")))
         try:
             _, entries = read_bigf(source)
+            groups, material_images = _atlas_candidates(coll, materials, self.export_psh_edits)
+            atlases = {}
+            edited_atlases = {}
+            for name, _ in entries:
+                psh = os.path.basename(name).lower()
+                if psh not in groups:
+                    continue
+                imported, edited = groups[psh]
+                candidates = edited or imported
+                if len(candidates) > 1:
+                    (first, first_index), (second, second_index) = list(candidates.items())[:2]
+                    raise ValueError(
+                        "%s: materials %d and %d specify different atlas images (%s and %s). "
+                        "Use one edited atlas per PSH."
+                        % (name, first_index, second_index, first.name, second.name)
+                    )
+                image = next(iter(candidates))
+                atlases[name] = image
+                if edited:
+                    edited_atlases[psh] = image
+            shared_images = {
+                index: edited_atlases[psh] for index, material in materials.items()
+                if (psh := _psh_name(material)) in edited_atlases
+            }
+            material_images.update(shared_images)
+            signal_image = material_images.get(28)
+            rear_signal_pair = (geo_member.lower() == "zzbmwzh.geo" and signal_image is not None
+                                and signal_image == material_images.get(34) and bool(_psh_name(materials[28])))
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_export_") as temp:
                 new_geo = None
                 if self.export_geometry:
@@ -456,14 +501,10 @@ class ExportNFSVIV(Operator, ExportHelper):
                 rebuilt.append((name, payload))
             if new_geo is not None:
                 rebuilt.append((hd_geo_member, new_geo))
-            for name, _ in entries:
-                if not name.lower().endswith(".psh"):
-                    continue
-                image = _image_for_psh(name, materials, self.export_psh_edits)
-                if image is not None:
-                    hd_member = name + ".hd.png"
-                    hd_images[hd_member.lower()] = (hd_member, _hd_png_payload(image))
-                    hd_members[name.lower()] = hd_member
+            for name, image in atlases.items():
+                hd_member = name + ".hd.png"
+                hd_images[hd_member.lower()] = (hd_member, _hd_png_payload(image))
+                hd_members[os.path.basename(name).lower()] = hd_member
             source_slots = {"h": 0, "i": 1, "l": 2, "d": 3, "g": 4, "": 5}
             hd_map = bytearray([255] * 51)
             hd_colors = bytearray([255] * 51)
@@ -482,10 +523,9 @@ class ExportNFSVIV(Operator, ExportHelper):
             for texture_index in range(len(hd_map)):
                 material = materials.get(texture_index)
                 source_file = material.get("nfs_psh_source_file") if material is not None else None
-                image = _replacement_image(material, self.export_psh_edits)
                 if not source_file:
                     continue
-                if image is None:
+                if texture_index not in material_images:
                     # The scene may have reverted this material to its imported PSH
                     # while the VIV on disk still has an older HD override.
                     if (hd_map[texture_index] < 6
@@ -494,7 +534,7 @@ class ExportNFSVIV(Operator, ExportHelper):
                         hd_map[texture_index] = 255
                         hd_colors[texture_index] = 255
                     continue
-                if source_file.lower() not in hd_members:
+                if _psh_name(material) not in hd_members:
                     continue
                 stem = os.path.splitext(source_file)[0].lower()
                 suffix = stem[-1:] if stem and stem[-1:] in source_slots else ""
@@ -532,6 +572,17 @@ class ExportNFSVIV(Operator, ExportHelper):
             output = write_bigf(rebuilt)
             with open(self.filepath, "wb") as f:
                 f.write(output)
+            for index, image in shared_images.items():
+                material = materials[index]
+                if not material.is_editable:
+                    continue
+                node = _atlas_texture_node(material)
+                if node is not None and node.image != image and not node.is_property_readonly("image"):
+                    node.image = image
+            if edited_atlases:
+                previous_atlases = dict(coll.get("nfs_viv_shared_atlases", {}).items())
+                previous_atlases.update(edited_atlases)
+                coll["nfs_viv_shared_atlases"] = previous_atlases
             message = "Preserved original GEO and PSH; saved %d HD atlas(es)%s" % (
                 len(hd_images), " and HD geometry" if new_geo is not None else "")
             self.report({"INFO"}, message)
@@ -554,9 +605,11 @@ class ExportNFSVIV(Operator, ExportHelper):
             self.layout.prop(self, "rear_signal_v_offset")
         if coll and coll.get("nfs_viv_source"):
             palette_materials = []
-            for index, material in sorted(_collection_materials(coll).items()):
-                image = _replacement_image(material, self.export_psh_edits)
-                if image is not None and "nfs_hd_color_specific" in material:
+            materials = _collection_materials(coll)
+            groups, images = _atlas_candidates(coll, materials, self.export_psh_edits)
+            edited_pages = {psh for psh, (_, edited) in groups.items() if edited}
+            for index, material in sorted(materials.items()):
+                if (index in images or _psh_name(material) in edited_pages) and "nfs_hd_color_specific" in material:
                     palette_materials.append((index, material))
             if palette_materials:
                 box = self.layout.box()

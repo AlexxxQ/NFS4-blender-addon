@@ -622,7 +622,8 @@ def _supports_hd_background(image):
     bank = (image.get("nfs_ui_member") or Path(image["nfs_ui_source"]).name).lower()
     return (bank in menu_layout.MAIN_BANKS or bank in menu_layout.USER_BANKS or
             bank in {"ztrack.psh", "zrec.psh", "ztourn.psh", "zinfo.psh", "zcars.psh", "ztrophy.psh",
-                     "zsti.psh", "zcarsb.psh", "zaudio.psh", "zdsply.psh", "zpctrl.psh", "ztrnstd.psh", "ztrnst1.psh"})
+                     "zsti.psh", "zcarsb.psh", "zaudio.psh", "zdsply.psh", "zpctrl.psh", "ztrnstd.psh", "ztrnst1.psh",
+                     "ztitle.psh"})
 
 
 class NFS_OT_ReplaceMenuImage(Operator, ImportHelper):
