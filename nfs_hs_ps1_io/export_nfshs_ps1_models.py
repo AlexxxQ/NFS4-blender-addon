@@ -44,7 +44,7 @@ VERTEX_SCALE = 256
 NVERTEX_SCALE = 4096
 
 
-def main(context, export_path, export_traffic, m, collections=None, custom_rear_signal=False):
+def main(context, export_path, export_traffic, m, collections=None, rear_lamps=(), reference=None):
 	os.system('cls')
 	start_time = time.time()
 	
@@ -67,7 +67,7 @@ def main(context, export_path, export_traffic, m, collections=None, custom_rear_
 		objects = main_collection.objects
 		object_index = -1
 		
-		if export_traffic == False:
+		if not export_traffic or main_collection.get("nfs_viv_source"):
 			try:
 				header_unk0 = [id_to_int(i) for i in main_collection["header_unk0"]]
 			except:
@@ -136,7 +136,8 @@ def main(context, export_path, export_traffic, m, collections=None, custom_rear_
 		
 		if not export_traffic and main_collection.get("nfs_viv_geo_member", "").lower() == "zzbmwzh.geo":
 			place_bmw_z3_upgrade_exhaust(Transformer_zObjects)
-			prepare_bmw_z3_rear_signals(Transformer_zObjects, custom_rear_signal)
+		if not export_traffic and rear_lamps and reference:
+			prepare_rear_lamps(Transformer_zObjects, reference, rear_lamps)
 		Transformer_zScene = [header_unk0, header_unk1, Transformer_zObjects]
 		
 		## Writing data
@@ -172,27 +173,48 @@ def place_bmw_z3_upgrade_exhaust(objects):
 		face[10:12], face[12:14] = face[12:14], face[10:12]
 
 
-def prepare_bmw_z3_rear_signals(objects, custom_atlas):
-	"""Restore the side flag when rear signal faces were recreated in Blender."""
-	high = objects[25]
-	mid = objects[26]
-	high_v = [v for face in high[8] if face[1] == 28 for v in face[9:14:2]]
-	mid_v = [v for face in mid[8] if face[1] == 28 for v in face[9:14:2]]
-	if (custom_atlas and high_v and (min(high_v) < 44 / 255 or max(high_v) > 65 / 255)
-			and mid_v and all(43 / 255 <= v <= 66 / 255 for v in mid_v)
-			and all(face[1] == 28 for face in high[8] + mid[8])):
-		# The stock mid-detail lamps still point into the old atlas region.
-		# Reuse the edited high-detail lamps at this distance.
-		objects[26] = high
-		mid = high
-	body_x = objects[0][2][0]
-	for part in (high,) if mid is high else (high, mid):
-		local_x = (part[2][0] - body_x) * VERTEX_SCALE / TRANSLATION_SCALE
-		for face in part[8]:
-			if face[1] != 28:
-				continue
-			center_x = sum(part[9][vertex][0] for vertex in face[2:5]) / 3 + local_x
-			face[0] = (face[0] & 0x7fff) - (0x8000 if center_x > 0 else 0)
+def prepare_rear_lamps(objects, stock, materials):
+	"""Keep explicitly edited MID lamps, replacing only untouched stock copies."""
+	def unchanged(part, original):
+		if part[0:2] != original[0:2]:
+			return False
+		# Compare the actual vertex-to-UV assignments, including subpixel edits.
+		# A mirrored import flips X and reverses the order of each triangle.
+		def triangles(obj):
+			return sorted((f[0], f[1], sorted((i, *uv) for i, uv in zip(f[2:5], f[5:8]))) for f in obj[8])
+
+		if triangles(part) != triangles(original):
+			return False
+		if any(abs(f[8 + j] * 255 - f[5 + j // 2][j % 2]) > 0.001
+			   for f in part[8] for j in range(6)):
+			return False
+		for sign in (1, -1):
+			def same(p, q, scale, tolerance):
+				return all(abs(a - b * scale * axis) <= tolerance for a, b, axis in zip(p, q, (sign, 1, 1)))
+
+			if (same(part[2], original[2], TRANSLATION_SCALE, 0.5) and
+					all(same(p, q, VERTEX_SCALE, 0.001) for p, q in zip(part[9], original[6]))):
+				return True
+		return False
+
+	for hi, mid in ((16, 17), (25, 26)):
+		high = objects[hi]
+		low = objects[mid]
+		ids = {face[1] for face in high[8]}
+		if (ids and ids <= materials and ids == {f[1] for f in low[8]}
+				and not unchanged(high, stock[hi]) and unchanged(low, stock[mid])):
+			objects[mid] = high
+		for part in (high, objects[mid]):
+			# Keep the indicator side in game space even after a mirrored import.
+			for texture in materials:
+				faces = [f for f in part[8] if f[1] == texture]
+				if not faces or (texture != 28 and len({f[0] & 0x8000 for f in faces}) != 1):
+					continue
+				local_x = (part[2][0] - objects[0][2][0]) * VERTEX_SCALE / TRANSLATION_SCALE
+				centers = [sum(part[9][i][0] for i in f[2:5]) / 3 + local_x for f in faces]
+				if min(centers) < 0 < max(centers):
+					for face, x in zip(faces, centers):
+						face[0] = (face[0] & 0x7fff) - (0x8000 if x > 0 else 0)
 
 
 def read_object(object):

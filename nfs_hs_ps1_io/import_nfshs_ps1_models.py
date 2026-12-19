@@ -457,6 +457,33 @@ def read_Transformer_zObj(f, is_traffic, index):
 	return Transformer_zObj
 
 
+def detect_geo_traffic(data):
+	"""Identify GEOs whose object records omit the reflection normals."""
+	for is_traffic in (False, True):
+		cursor = (57 + 90) * 4
+		for index in range(57):
+			if cursor + 28 > len(data):
+				break
+			vertices, faces = struct.unpack_from('<HH', data, cursor)
+			vertex_bytes = vertices * 6 + (vertices % 2) * 2
+			has_normals = not is_traffic and get_R3DCar_ObjectInfo(index)[1] & 1
+			faces_start = cursor + 28 + vertex_bytes * (2 if has_normals else 1)
+			cursor = faces_start + faces * 12
+			if cursor > len(data) or any(
+				max(data[offset + 3:offset + 6]) >= vertices
+				for offset in range(faces_start, cursor, 12)
+			):
+				break
+		else:
+			if cursor == len(data):
+				return is_traffic
+			if len(data) - cursor >= 16 and data[cursor:cursor + 8] == b'NFSUV16\0':
+				version, objects, size = struct.unpack_from('<HHI', data, cursor + 8)
+				if version in (1, 2) and objects == 57 and size == len(data) - cursor - 16:
+					return is_traffic
+	raise ValueError("Invalid GEO object layout")
+
+
 def read_Transformer_zScene(file_path, is_traffic):
 	Transformer_zObjects = []
 	

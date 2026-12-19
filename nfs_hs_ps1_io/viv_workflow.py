@@ -60,16 +60,83 @@ def write_bigf(entries):
     return b"BIGF" + struct.pack(">III", offset, len(entries), data_offset) + table + b"".join(payloads)
 
 
-def _bind_bmw_z3_brake_overlay(geo_name, geo, slots, colors):
-    if os.path.basename(geo_name).lower() not in {"zzbmwz.geo", "zzbmwzh.geo", "zzbmwzs.geo"}:
+# GEO material IDs shared by the vehicle renderer. Only the first overlay
+# represents the active lamp. Other entries (including sirens) stay untouched.
+REAR_LAMPS = (
+    (24, 30, "rear_brake_v_offset", "Brake lights"),
+    (25, 31, "side_brake_v_offset", "Secondary brake lights"),
+    (28, 34, "rear_signal_v_offset", "Rear turn signal"),
+)
+
+
+def _rear_pairs(geo):
+    if len(geo) < 588:
         return
-    base, lit = 24, 30
-    overlay = 57 * 4 + base * 3 * 4
-    if len(geo) < overlay + 4 or struct.unpack_from("<hBB", geo, overlay) != (6, 0, 22):
-        return
-    if slots[base] < 6 and slots[lit] == 255:
-        slots[lit] = slots[base]
-        colors[lit] = colors[base]
+    for base, lit, prop, label in REAR_LAMPS:
+        pos = 57 * 4 + base * 12
+        delta, u, v = struct.unpack_from("<hBb", geo, pos)
+        if base + delta == lit:
+            yield base, lit, prop, label, pos, v
+
+
+def _lamp_settings(materials, geo, images):
+    for base, lit, prop, label, pos, v in _rear_pairs(geo):
+        image = images.get(base)
+        if base not in materials or image is None:
+            continue
+        scale = max(2, image.size[1] // 256)
+        yield prop, label, base, lit, scale, v * scale
+
+
+def _bind_rear_lamps(geo, slots, colors, heights, overrides):
+    data = bytearray(geo)
+    for base, lit, prop, label, pos, v in _rear_pairs(geo):
+        slot = slots[base]
+        if slot >= 6 or slot not in heights or slots[lit] not in (slot, 255):
+            continue
+        slots[lit], colors[lit] = slot, colors[base]
+        if prop not in overrides:
+            continue
+        scale = heights[slot] // 256
+        pixels = overrides[prop]
+        if pixels % scale or not -128 * scale <= pixels <= 127 * scale:
+            raise ValueError("%s V offset must be a multiple of %d px from %d to %d for this atlas."
+                             % (label, scale, -128 * scale, 127 * scale))
+        data[pos + 3] = (pixels // scale) & 255
+    return bytes(data)
+
+
+def _add_lamp_previews(coll, geo):
+    # These are unused slots, not duplicate geometry. Keep the off material on the faces.
+    materials = _collection_materials(coll)
+    for base, lit, prop, label, pos, v in _rear_pairs(geo):
+        source = materials.get(base)
+        if source is None or lit in materials or _atlas_texture_node(source) is None:
+            continue
+        targets = [obj.data for obj in coll.objects if obj.type == 'MESH'
+                   and source.name in obj.data.materials
+                   and any(obj.data.materials[p.material_index] == source for p in obj.data.polygons)
+                   and not any(m and m.get("nfs_lamp_preview") == base for m in obj.data.materials)]
+        if not targets:
+            continue
+        preview = source.copy()
+        preview.name = str(lit)
+        preview["nfs_lamp_preview"] = base
+        node = _atlas_texture_node(preview)
+        tree = preview.node_tree
+        uv = tree.nodes.new("ShaderNodeTexCoord")
+        shift = tree.nodes.new("ShaderNodeVectorMath")
+        shift.operation = 'ADD'
+        shift.name = "NFS lamp offset"
+        shift.label = label + " ON"
+        shift.inputs[1].default_value = (geo[pos + 2] / 256, -v / 256, 0)
+        uv.location = (node.location.x - 460, node.location.y)
+        shift.location = (node.location.x - 230, node.location.y)
+        tree.links.new(uv.outputs["UV"], shift.inputs[0])
+        tree.links.new(shift.outputs[0], node.inputs["Vector"])
+        for mesh in targets:
+            if preview.name not in mesh.materials:
+                mesh.materials.append(preview)
 
 
 def _image_png_payload(image):
@@ -117,7 +184,7 @@ def _collection_materials(collection):
         if obj.type != 'MESH':
             continue
         for material in obj.data.materials:
-            if material is None:
+            if material is None or "nfs_lamp_preview" in material:
                 continue
             try:
                 texture_index = int(material.name.split('.', 1)[0])
@@ -340,15 +407,17 @@ class ImportNFSVIV(Operator, ImportHelper):
                 self.report({"ERROR"}, "Selected GEO was not found in its VIV archive")
                 return {"CANCELLED"}
             hd_map = next((data for name, data in entries if name.lower() == "nfs4_hd_map.bin"), b"")
+            members = dict(entries)
+            geo = members.get(selected + ".hd", members[selected])
+            is_traffic = geo_import.detect_geo_traffic(geo)
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_") as temp:
-                hd_geo = dict(entries).get(selected + ".hd")
                 for name, payload in entries:
                     lower_name = name.lower()
                     if name == selected or lower_name.endswith(".psh") or lower_name.endswith(".psh.hd.png"):
                         with open(os.path.join(temp, os.path.basename(name)), "wb") as f:
-                            f.write(hd_geo if name == selected and hd_geo is not None else payload)
+                            f.write(geo if name == selected else payload)
                 geo_path = os.path.join(temp, os.path.basename(selected))
-                status = geo_import.main(context, geo_path, False, self.clear_scene,
+                status = geo_import.main(context, geo_path, is_traffic, self.clear_scene,
                                          default_geo_matrix(), self.mirror_left_right,
                                          int(self.car_color), self.level2_stripes, hd_map)
             if status == {"CANCELLED"}:
@@ -358,6 +427,8 @@ class ImportNFSVIV(Operator, ImportHelper):
                 coll["nfs_viv_source"] = os.path.abspath(archive_path)
                 coll["nfs_viv_geo_member"] = selected
                 coll["nfs_viv_members"] = json.dumps([n for n, _ in entries])
+                if not is_traffic:
+                    _add_lamp_previews(coll, geo)
             self.report({"INFO"}, "Imported %s from VIV" % os.path.basename(selected))
             return {"FINISHED"}
         except Exception as exc:
@@ -403,14 +474,16 @@ class ExportNFSVIV(Operator, ExportHelper):
         description="Store edited 256x256 images as separate HD atlases and preserve original PSH pages",
         default=False,
     )
+    lamp_fields: StringProperty(default="[]", options={'HIDDEN', 'SKIP_SAVE'})
+    rear_brake_v_offset: IntProperty(
+        name="Brake light V offset (HD px)", default=44, min=-512, max=508, options={'SKIP_SAVE'},
+        description="Material 24 to 30. Positive values move downward in the HD atlas")
+    side_brake_v_offset: IntProperty(
+        name="Secondary brake V offset (HD px)", default=44, min=-512, max=508, options={'SKIP_SAVE'},
+        description="Material 25 to 31. Positive values move downward in the HD atlas")
     rear_signal_v_offset: IntProperty(
-        name="Rear turn signal V offset (HD px)",
-        description="Vertical shift from material 28 to 34 in the BMW Z3 H atlas. Positive values move downward",
-        default=20,
-        min=-256,
-        max=254,
-        step=2,
-    )
+        name="Rear turn signal V offset (HD px)", default=176, min=-512, max=508, options={'SKIP_SAVE'},
+        description="Material 28 to 34. Positive values move downward in the HD atlas")
     hd_palette_color: EnumProperty(
         name="HD color for palette textures",
         description="Limit HD palette-based pages to one paint color",
@@ -424,7 +497,26 @@ class ExportNFSVIV(Operator, ExportHelper):
         coll = context.collection
         if coll and coll.get("nfs_viv_source"):
             self.filepath = os.path.splitext(os.path.basename(coll["nfs_viv_source"]))[0] + "_edited.viv"
-            _initialize_hd_color_options(coll, _collection_materials(coll))
+            materials = _collection_materials(coll)
+            _initialize_hd_color_options(coll, materials)
+            if "nfs_export_geometry" in coll:
+                self.export_geometry = bool(coll["nfs_export_geometry"])
+            try:
+                entries = dict(read_bigf(coll["nfs_viv_source"])[1])
+                name = coll["nfs_viv_geo_member"]
+                geo = entries.get(name + ".hd", entries[name])
+                groups, images = _atlas_candidates(coll, materials, self.export_psh_edits)
+                for base, mat in materials.items():
+                    group = groups.get(_psh_name(mat))
+                    if group and group[1]:
+                        images[base] = next(iter(group[1]))
+                fields = [] if geo_import.detect_geo_traffic(geo) else list(_lamp_settings(materials, geo, images))
+                self.lamp_fields = json.dumps(fields)
+                for prop, _, _, _, scale, pixels in fields:
+                    setattr(self, prop, coll.get("nfs_" + prop, pixels // scale) * scale)
+            except (OSError, KeyError, ValueError) as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
         return ExportHelper.invoke(self, context, event)
 
     def execute(self, context):
@@ -438,6 +530,9 @@ class ExportNFSVIV(Operator, ExportHelper):
         _initialize_hd_color_options(coll, materials)
         try:
             _, entries = read_bigf(source)
+            original_geo = dict(entries).get(geo_member)
+            if original_geo is None:
+                raise ValueError("Original GEO member not found in source archive")
             groups, material_images = _atlas_candidates(coll, materials, self.export_psh_edits)
             atlases = {}
             edited_atlases = {}
@@ -463,14 +558,20 @@ class ExportNFSVIV(Operator, ExportHelper):
                 if (psh := _psh_name(material)) in edited_atlases
             }
             material_images.update(shared_images)
-            signal_image = material_images.get(28)
-            rear_signal_pair = (geo_member.lower() == "zzbmwzh.geo" and signal_image is not None
-                                and signal_image == material_images.get(34) and bool(_psh_name(materials[28])))
+            lamp_materials = {base for base, *_ in _rear_pairs(original_geo) if base in material_images}
             with tempfile.TemporaryDirectory(prefix="nfshs_viv_export_") as temp:
                 new_geo = None
                 if self.export_geometry:
-                    geo_status = geo_export.main(context, temp, False, default_geo_matrix(), [coll],
-                                                custom_rear_signal=rear_signal_pair)
+                    is_traffic = geo_import.detect_geo_traffic(original_geo)
+                    reference = None
+                    if lamp_materials and not is_traffic:
+                        original_path = os.path.join(temp, "stock.geo")
+                        with open(original_path, "wb") as stream:
+                            stream.write(original_geo)
+                        reference = geo_import.read_Transformer_zScene(original_path, False)[2]
+                        os.remove(original_path)
+                    geo_status = geo_export.main(context, temp, is_traffic, default_geo_matrix(), [coll],
+                                                rear_lamps=lamp_materials, reference=reference)
                     if geo_status != {"FINISHED"}:
                         raise ValueError("GEO export was cancelled. Check the Blender console; PS1 GEO face indices are one byte, so a face cannot reference a vertex above index 255.")
                     exported = os.path.join(temp, coll.name)
@@ -480,9 +581,6 @@ class ExportNFSVIV(Operator, ExportHelper):
                             raise ValueError("GEO exporter did not produce a file")
                         exported = candidates[0]
                     new_geo = open(exported, "rb").read()
-            original_geo = dict(entries).get(geo_member)
-            if original_geo is None:
-                raise ValueError("Original GEO member not found in source archive")
             hd_geo_member = geo_member + ".hd"
             rebuilt = []
             hd_images = {}
@@ -531,6 +629,9 @@ class ExportNFSVIV(Operator, ExportHelper):
                     if (hd_map[texture_index] < 6
                             and (hd_colors[texture_index] >= 16 or hd_colors[texture_index] == imported_color)
                             and _stock_psh_image(material, source_file)):
+                        for base, lit, *_ in _rear_pairs(original_geo):
+                            if base == texture_index and lit not in materials and hd_map[lit] == hd_map[base]:
+                                hd_map[lit] = hd_colors[lit] = 255
                         hd_map[texture_index] = 255
                         hd_colors[texture_index] = 255
                     continue
@@ -550,28 +651,70 @@ class ExportNFSVIV(Operator, ExportHelper):
                             hd_colors[texture_index] = target_color
             if has_color_specific_hd and not 0 <= target_color < 16:
                 raise ValueError("This collection has no saved paint color. Choose a color in HD color for palette textures.")
-            if rear_signal_pair and hd_map[28] < 6 and not materials[34].get("nfs_psh_source_file"):
-                # Material 34 can be a spare slot with no imported PSH metadata.
-                hd_map[34], hd_colors[34] = hd_map[28], hd_colors[28]
             geo = dict(rebuilt).get(hd_geo_member, original_geo)
-            _bind_bmw_z3_brake_overlay(geo_member, geo, hd_map, hd_colors)
-            if geo_member.lower() == "zzbmwzh.geo" and hd_map[28] == hd_map[34] < 6:
-                # The GEO stores UV offsets in 256-pixel atlas units.
-                if self.rear_signal_v_offset % 2:
-                    raise ValueError("Rear turn signal offset must be an even number of HD pixels.")
-                overlay = 57 * 4 + 28 * 3 * 4
-                if len(geo) < overlay + 4 or struct.unpack_from("<hB", geo, overlay) != (6, 0):
-                    raise ValueError("BMW Z3 rear turn signal overlay 28 -> 34 was not found.")
-                hd_geo = bytearray(geo)
-                hd_geo[overlay + 3] = (self.rear_signal_v_offset // 2) & 255
-                rebuilt = [(name, payload) for name, payload in rebuilt if name != hd_geo_member]
-                rebuilt.append((hd_geo_member, bytes(hd_geo)))
+            previous = dict(entries).get(hd_geo_member, original_geo)
+            heights = {}
+            for name, payload in hd_images.values():
+                stem = os.path.basename(name).lower()[:-len(".psh.hd.png")]
+                slot = source_slots.get(stem[-1:], 5)
+                height = struct.unpack_from(">I", payload, 20)[0]
+                if height in (512, 1024):
+                    heights[slot] = height
+            overrides = {}
+            # Resetting a field in Blender can clear its RNA "set" flag while
+            # the dialog still displays the default. Always use visible fields.
+            dialog_offsets = {field[0] for field in json.loads(self.lamp_fields)}
+            if not geo_import.detect_geo_traffic(original_geo):
+                for base, lit, prop, _, _, v in _rear_pairs(previous):
+                    slot = hd_map[base]
+                    if slot not in heights or hd_map[lit] not in (slot, 255):
+                        continue
+                    scale = heights[slot] // 256
+                    if prop in dialog_offsets or self.properties.is_property_set(prop):
+                        overrides[prop] = getattr(self, prop)
+                    else:
+                        # Scripted export without a dialog or explicit override.
+                        overrides[prop] = coll.get("nfs_" + prop, v) * scale
+                updated = _bind_rear_lamps(geo, hd_map, hd_colors, heights, overrides)
+                if updated != geo:
+                    rebuilt = [(name, payload) for name, payload in rebuilt if name != hd_geo_member]
+                    rebuilt.append((hd_geo_member, updated))
+                geo = updated
             if any(value != 255 for value in hd_map):
                 rebuilt.append(("NFS4_HD_MAP.BIN", bytes(hd_map + hd_colors)))
             rebuilt.extend(hd_images.values())
+            saved_offsets = {}
+            for base, _, prop, label, _, value in _rear_pairs(geo):
+                if prop in overrides:
+                    pixels = value * (heights[hd_map[base]] // 256)
+                    if pixels == overrides[prop]:
+                        saved_offsets[prop] = "%s %d px" % (label, pixels)
+            missing = dialog_offsets.union(overrides).difference(saved_offsets)
+            if missing:
+                labels = [label for _, _, prop, label in REAR_LAMPS if prop in missing]
+                raise ValueError("Cannot write HD lamp offsets for %s. Check the atlas and material bindings."
+                                 % ", ".join(labels))
             output = write_bigf(rebuilt)
             with open(self.filepath, "wb") as f:
                 f.write(output)
+            if overrides:
+                coll["nfs_export_geometry"] = self.export_geometry
+                _add_lamp_previews(coll, geo)
+            for base, _, prop, _, _, v in _rear_pairs(geo):
+                if prop not in overrides:
+                    continue
+                coll["nfs_" + prop] = v
+                for obj in coll.objects:
+                    if obj.type != 'MESH':
+                        continue
+                    for mat in obj.data.materials:
+                        if mat and mat.get("nfs_lamp_preview") == base and mat.node_tree and mat.is_editable:
+                            shift = mat.node_tree.nodes.get("NFS lamp offset")
+                            if shift:
+                                shift.inputs[1].default_value[1] = -v / 256
+                            node = _atlas_texture_node(mat)
+                            if node and base in material_images:
+                                node.image = material_images[base]
             for index, image in shared_images.items():
                 material = materials[index]
                 if not material.is_editable:
@@ -585,6 +728,8 @@ class ExportNFSVIV(Operator, ExportHelper):
                 coll["nfs_viv_shared_atlases"] = previous_atlases
             message = "Preserved original GEO and PSH; saved %d HD atlas(es)%s" % (
                 len(hd_images), " and HD geometry" if new_geo is not None else "")
+            if saved_offsets:
+                message = "VIV saved. " + ", ".join(saved_offsets.values())
             self.report({"INFO"}, message)
             return {"FINISHED"}
         except Exception as exc:
@@ -601,8 +746,14 @@ class ExportNFSVIV(Operator, ExportHelper):
         self.layout.label(text="Original GEO and PSH are preserved. Export mesh and UV changes for HD mode.")
         self.layout.prop(self, "export_psh_edits")
         self.layout.prop(self, "hd_palette_color")
-        if coll and coll.get("nfs_viv_geo_member", "").lower() == "zzbmwzh.geo":
-            self.layout.prop(self, "rear_signal_v_offset")
+        fields = json.loads(self.lamp_fields)
+        if fields:
+            box = self.layout.box()
+            box.label(text="Rear lamps - vertical offset in HD pixels")
+            for prop, label, base, lit, scale, _ in fields:
+                box.label(text="%s %d > %d" % (label, base, lit))
+                box.prop(self, prop, text="V offset (step %d px)" % scale)
+            box.label(text="Positive shifts down. Enable geometry for edited UVs.")
         if coll and coll.get("nfs_viv_source"):
             palette_materials = []
             materials = _collection_materials(coll)
