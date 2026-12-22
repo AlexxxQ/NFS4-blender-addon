@@ -9,14 +9,15 @@ import zlib
 
 import bpy
 import numpy as np
-from bpy.props import StringProperty
+from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper
 from mathutils import Matrix
 from mathutils.kdtree import KDTree
 
+from . import track_lighting, track_override, track_fog
 from . import import_nfshs_ps1_tracks as track
-from .menu_assets import _read_pixels, _write_atomic
+from .menu_assets import _read_pixels
 from .track_override import (
     ATLAS_SIZES, EXTENSION, FACE_NORMALS, FACE_UV, FLIP_DIAGONAL, HEADER,
     KEEP_SOURCE_UV, MAGIC, MAGIC_EXTENDED, MATERIAL_UV, TRIANGULATED, WELD, from_words,
@@ -24,12 +25,7 @@ from .track_override import (
 
 
 def _collection(context):
-    collection = context.collection
-    while collection is not None:
-        if collection.get('nfs_track_source'):
-            return collection
-        collection = next((candidate for candidate in bpy.data.collections if collection.name in candidate.children), None)
-    return None
+    return track_lighting.collection(context)
 
 
 def _uv_words(uvs):
@@ -373,7 +369,22 @@ def _atlas(collection, filepath, stock_psh):
             bpy.data.images.remove(image)
 
 
-def export_track(context, collection, destination, atlas_path=''):
+def _lighting_payload(collection, destination, source, persistent):
+    # Keep every existing UV, atlas, weld and normal byte intact.
+    path = destination if destination.is_file() else Path(collection.get('nfs_track_trh', ''))
+    if path.is_file():
+        overlay = track_override.read_overlay(path, source)
+        data = path.read_bytes()
+        header = list(HEADER.unpack_from(data))
+        return overlay.geometry or source, header, data[HEADER.size + header[3]:]
+    start, end = track._payload(source, track._first(persistent, 2))
+    count = (end - start) // 10
+    if not 0 < count <= 1024:
+        raise ValueError('Unsupported GRP material count.')
+    return source, [MAGIC, len(source), zlib.crc32(source), 0, 0, 0, count, 0, 0], bytes(count * MATERIAL_UV.size)
+
+
+def export_track(context, collection, destination, atlas_path='', lighting_only=False, report=None):
     if context.object and context.object.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
     source_path = Path(collection['nfs_track_source'])
@@ -386,7 +397,10 @@ def export_track(context, collection, destination, atlas_path=''):
         raise ValueError('The original GRP has changed since this TRH was imported.')
     if 'nfs_track_imported_geometry' in collection:
         reference = zlib.decompress(base64.b64decode(collection['nfs_track_imported_geometry']))
-    output = bytearray(reference)
+    if 'nfs_track_light_crc' in collection and int(collection['nfs_track_light_crc']) != zlib.crc32(source):
+        raise ValueError('Source GRP changed since import. Reimport this variant.')
+    if lighting_only and not collection.get(track_lighting.GROUP):
+        raise ValueError('Reimport this track to enable lighting.')
     root = struct.unpack_from('<4i', source)
     groups = track._children(source, (root[0], 0, root[1], root[3]))
     chunks = [group for group in groups if group[0] == 0x1d]
@@ -394,13 +408,20 @@ def export_track(context, collection, destination, atlas_path=''):
     start, end = track._payload(source, centers_group)
     centers = list(struct.iter_unpack('<3i', source[start:end]))
     persistent = track._children(source, track._first(groups, 0x21))
+    if lighting_only:
+        base, header, tail = _lighting_payload(collection, destination, source, persistent)
+    else:
+        base = reference
+    output = bytearray(base)
+    lighting = track_lighting.Bake(collection, output, groups, reference)
     scale = collection['nfs_track_scale']
     axes = list(collection['nfs_track_axes'])
     inverse = Matrix(tuple(axes[i:i+4] for i in range(0, 16, 4))).inverted()
     definitions = track._read_object_definitions(reference, persistent, scale, skip_hidden=reimported)
     stock_psh = source_path.with_name(source_path.stem + '0.PSH')
-    defaults = _default_uvs(source, persistent, stock_psh)
-    width, height, pixels, original_atlas = _atlas(collection, atlas_path, stock_psh)
+    if not lighting_only:
+        defaults = _default_uvs(source, persistent, stock_psh)
+        width, height, pixels, original_atlas = _atlas(collection, atlas_path, stock_psh)
     overrides = {}
     welds, normals = {}, {}
     depsgraph = context.evaluated_depsgraph_get()
@@ -423,7 +444,8 @@ def export_track(context, collection, destination, atlas_path=''):
             if offset not in instances or offset in seen_instances or instances[offset]['definition_index'] != index:
                 raise ValueError(f'{obj.name}: duplicate or invalid source instance.')
             seen_instances.add(offset)
-            _instance_position(obj, inverse, scale, instances[offset], output)
+            if not lighting_only:
+                _instance_position(obj, inverse, scale, instances[offset], output)
             if index in mesh_by_definition:
                 if mesh_by_definition[index] != obj.data:
                     raise ValueError(f'{obj.name}: keep instances of a track mesh linked.')
@@ -436,6 +458,9 @@ def export_track(context, collection, destination, atlas_path=''):
                                                 definition['material_ids'], obj.data)
             owner = 0x8000 | index
             vertex_map, welds[owner] = _weld_vertices(evaluated, vertex_map, definition['faces'], face_map)
+            lighting.paint(evaluated, definition['vertex_offsets'], vertex_map)
+            if lighting_only:
+                continue
             _vertices(evaluated, identity, scale, (0, 0, 0), definition['vertex_offsets'], vertex_map, output)
             _faces(evaluated, face_map, definition['face_records'], definition['material_ids'],
                    owner, defaults, overrides, output, identity.to_3x3(), normals, obj.data)
@@ -451,11 +476,23 @@ def export_track(context, collection, destination, atlas_path=''):
             vertex_map, face_map = _mesh_mapping(matching, vertices, faces, materials, obj.data)
             matrix = inverse @ obj.matrix_world
             vertex_map, welds[index] = _weld_vertices(evaluated, vertex_map, faces, face_map)
+            lighting.paint(evaluated, vertex_offsets, vertex_map)
+            if lighting_only:
+                continue
             _vertices(evaluated, matrix, scale, center, vertex_offsets, vertex_map, output)
             _faces(evaluated, face_map, face_records, materials, index, defaults, overrides, output,
                    matrix.to_3x3().inverted_safe().transposed(), normals, obj.data)
     if not seen_chunks:
         raise ValueError('Select the imported track collection.')
+    if lighting.approximated and report:
+        report({'WARNING'}, f'{lighting.approximated} painted vertices matched to nearest track palette colors')
+    if lighting_only:
+        geometry = bytes(output) if output != source else b''
+        header[3] = len(geometry)
+        payload = geometry + tail
+        header[-1] = zlib.crc32(payload)
+        track_fog.write_track(collection, destination, HEADER.pack(*header) + payload)
+        return len(seen_chunks), len(seen_instances), 0, 0, 0
     if len(overrides) > 64512:
         raise ValueError('Too many individually edited UV polygons in one track.')
     geometry = bytes(output) if output != source else b''
@@ -478,7 +515,7 @@ def export_track(context, collection, destination, atlas_path=''):
         payload += b''.join(FACE_NORMALS.pack(key, normals[key][0], *normals[key][1]) for key in sorted(normals))
     header = HEADER.pack(magic, len(source), zlib.crc32(source), len(geometry),
                          width, height, len(defaults), len(overrides), zlib.crc32(payload))
-    _write_atomic(destination, header + payload)
+    track_fog.write_track(collection, destination, header + payload)
     uv_count = sum((record[0] & KEEP_SOURCE_UV) == 0 for record in overrides.values())
     return len(seen_chunks), len(seen_instances), uv_count, weld_count, len(normals)
 
@@ -488,6 +525,7 @@ class EXPORT_OT_nfshs_ps1_track(Operator, ExportHelper):
     bl_label = 'Export NFS HS PS1 HD Track'
     filename_ext = '.TRH'
     filter_glob: StringProperty(default='*.TRH', options={'HIDDEN'})
+    lighting_only: BoolProperty(name="Lighting Only", default=False, options={'SKIP_SAVE'})
     atlas_path: StringProperty(name='HD Atlas PNG', subtype='FILE_PATH',
                                description='Optional PNG for the full atlas. Otherwise uses the atlas assigned in the scene')
 
@@ -496,18 +534,24 @@ class EXPORT_OT_nfshs_ps1_track(Operator, ExportHelper):
         if collection is None:
             self.report({'ERROR'}, 'Select a track collection imported with the current add-on.')
             return {'CANCELLED'}
-        self.filepath = Path(collection['nfs_track_source']).stem.upper() + '.TRH'
+        self.filepath = str(Path(collection['nfs_track_source']).with_suffix('.TRH'))
         return ExportHelper.invoke(self, context, event)
 
     def draw(self, context):
-        self.layout.prop(self, 'atlas_path')
+        self.layout.prop(self, 'lighting_only')
+        root = _collection(context)
+        if root and track_fog.ORIGINAL in root:
+            path, index = track_fog.location(root)
+            self.layout.label(text=f'Fog edits update {path.name} · {track_fog.VARIANTS[index]}', icon='INFO')
+        if not self.lighting_only:
+            self.layout.prop(self, 'atlas_path')
 
     def execute(self, context):
         try:
             collection = _collection(context)
             if collection is None:
                 raise ValueError('Select a track collection imported with the current add-on.')
-            chunks, objects, uvs, welds, normals = export_track(context, collection, Path(self.filepath), self.atlas_path)
+            chunks, objects, uvs, welds, normals = export_track(context, collection, Path(self.filepath), self.atlas_path, self.lighting_only, self.report)
             self.report({'INFO'}, f'Exported {chunks} chunks, {objects} instances, {uvs} UV overrides, '
                                   f'{welds} welded vertices and {normals} faces with authored normals')
             return {'FINISHED'}

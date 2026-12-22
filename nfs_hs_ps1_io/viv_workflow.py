@@ -459,6 +459,121 @@ def _initialize_hd_color_options(collection, materials):
     collection["nfs_hd_independent_color"] = True
 
 
+def _body_mask(entries, hd_images, hd_map, source_slots, mode, path, slot):
+    """Keep paint overlays independent from base atlases and the rim palette."""
+    if mode == "KEEP":
+        return
+    if mode == "REMOVE":
+        entries[:] = [(n, b) for n, b in entries if not n.lower().endswith(".psh.tune.png")]
+        return
+    pages = {}
+    for name, data in hd_images.values():
+        stem = os.path.basename(name).lower()[:-len(".psh.hd.png")]
+        page = source_slots.get(stem[-1:], 5)
+        if page in hd_map[:19]:
+            pages[page] = (name, data)
+    if not pages:
+        raise ValueError("A tuning mask requires an HD atlas assigned to body materials 0-18.")
+    if slot == "AUTO":
+        # top1 is the stock stripe surface on the F50.
+        target = next((hd_map[i] for i in (3, 4, 2, 0, 1) if hd_map[i] in pages), next(iter(pages)))
+    else:
+        target = int(slot)
+    if target not in pages:
+        raise ValueError("Selected atlas has no HD body materials. Try Auto.")
+    name, base = pages[target]
+    size = struct.unpack_from(">II", base, 16)
+    if not path:
+        raise ValueError("Choose a transparent PNG for the body tuning mask.")
+    filename = bpy.path.abspath(path)
+    with open(filename, "rb") as stream:
+        png = stream.read()
+    if (len(png) < 33 or not png.startswith(b"\x89PNG\r\n\x1a\n") or png[24:26] != b"\x08\x06"):
+        raise ValueError("Export an 8-bit RGB PNG with transparency (RGBA) from Photoshop.")
+    if struct.unpack_from(">II", png, 16) != size:
+        raise ValueError("Mask for %s must be %d x %d pixels." % (name, *size))
+    check = bpy.data.images.load(filename, check_existing=False)
+    try:
+        if tuple(check.size) != size:
+            raise ValueError("Cannot decode tuning mask.")
+    finally:
+        bpy.data.images.remove(check)
+    member = name[:-len(".hd.png")] + ".tune.png"
+    entries[:] = [(n, b) for n, b in entries if n.lower() != member.lower()]
+    entries.append((member, png))
+
+
+def _pick_tuning_png(current):
+    # Blender already owns the VIV file selector. Use an owned Win32 dialog
+    # without starting a second Blender file browser or changing the cwd.
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    class OpenFileName(ct.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("owner", w.HWND), ("instance", w.HINSTANCE),
+            ("filter", w.LPCWSTR), ("custom", w.LPWSTR), ("max_custom", w.DWORD),
+            ("index", w.DWORD), ("file", w.LPWSTR), ("capacity", w.DWORD),
+            ("file_title", w.LPWSTR), ("title_size", w.DWORD), ("directory", w.LPCWSTR),
+            ("title", w.LPCWSTR), ("flags", w.DWORD), ("offset", w.WORD),
+            ("extension", w.WORD), ("default_ext", w.LPCWSTR), ("data", ct.c_ssize_t),
+            ("hook", ct.c_void_p), ("template", w.LPCWSTR), ("reserved", ct.c_void_p),
+            ("reserved2", w.DWORD), ("flags_ex", w.DWORD)]
+
+    user = ct.WinDLL("user32")
+    user.GetActiveWindow.restype = w.HWND
+    api = ct.WinDLL("comdlg32")
+    api.GetOpenFileNameW.argtypes = [ct.POINTER(OpenFileName)]
+    buf = ct.create_unicode_buffer(32768)
+    if current and os.path.isfile(bpy.path.abspath(current)):
+        buf.value = os.path.basename(bpy.path.abspath(current))
+    info = OpenFileName()
+    info.size = ct.sizeof(info)
+    info.owner = user.GetActiveWindow()
+    info.filter = "PNG (*.png)\0*.png\0\0"
+    info.index = 1
+    info.file = ct.cast(buf, w.LPWSTR)
+    info.capacity = len(buf)
+    info.title = "Select HD body tuning PNG"
+    folder = os.path.dirname(bpy.path.abspath(current)) if current else ""
+    if not os.path.isdir(folder):
+        folder = os.path.dirname(bpy.data.filepath)
+        sibling = os.path.join(os.path.dirname(folder), "HD Tuning Masks")
+        if os.path.isdir(sibling):
+            folder = sibling
+    info.directory = folder or None
+    info.flags = 0x80000 | 0x1000 | 0x800 | 0x8 | 0x4  # Explorer, existing file/path, no chdir, hide read-only
+    if api.GetOpenFileNameW(ct.byref(info)):
+        return buf.value
+    error = api.CommDlgExtendedError()
+    if error:
+        raise OSError("PNG picker failed (0x%X)" % error)
+    return None
+
+
+class BrowseBodyMask(Operator):
+    bl_idname = "nfshsps1.browse_body_mask"
+    bl_label = "Choose tuning PNG"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        export = getattr(context.space_data, "active_operator", None)
+        props = getattr(export, "properties", export)
+        if not hasattr(props, "tuning_png"):
+            self.report({'ERROR'}, "Open the VIV export window first")
+            return {'CANCELLED'}
+        try:
+            path = _pick_tuning_png(props.tuning_png)
+        except OSError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        if not path:
+            return {'CANCELLED'}
+        props.tuning_png = path
+        context.area.tag_redraw()
+        return {'FINISHED'}
+
+
 class ExportNFSVIV(Operator, ExportHelper):
     bl_idname = "export_nfshsps1.viv"
     bl_label = "Export edited vehicle to VIV"
@@ -474,6 +589,15 @@ class ExportNFSVIV(Operator, ExportHelper):
         description="Store edited 256x256 images as separate HD atlases and preserve original PSH pages",
         default=False,
     )
+    tuning_mode: EnumProperty(name="Body tuning", options={'SKIP_SAVE'}, items=[
+        ("KEEP", "Keep embedded", "Keep tuning masks from the source VIV"),
+        ("PNG", "Use PNG", "Read the external PNG again on every export"),
+        ("REMOVE", "Restore stock stripes", "Remove all body masks from the exported VIV")])
+    tuning_png: StringProperty(name="Mask PNG", options={'SKIP_SAVE'})
+    tuning_slot: EnumProperty(name="Atlas", options={'SKIP_SAVE'}, items=[
+        ("AUTO", "Auto", "Use the HD body atlas, preferring top1"),
+        ("2", "L", "Light paint"), ("3", "D", "Dark paint"),
+        ("0", "H", "High"), ("1", "I", "Interior"), ("4", "G", "G"), ("5", "Base", "No suffix")])
     lamp_fields: StringProperty(default="[]", options={'HIDDEN', 'SKIP_SAVE'})
     rear_brake_v_offset: IntProperty(
         name="Brake light V offset (HD px)", default=44, min=-512, max=508, options={'SKIP_SAVE'},
@@ -499,6 +623,9 @@ class ExportNFSVIV(Operator, ExportHelper):
             self.filepath = os.path.splitext(os.path.basename(coll["nfs_viv_source"]))[0] + "_edited.viv"
             materials = _collection_materials(coll)
             _initialize_hd_color_options(coll, materials)
+            self.tuning_mode = coll.get("nfs_tuning_mode", "KEEP")
+            self.tuning_png = coll.get("nfs_tuning_png", "")
+            self.tuning_slot = coll.get("nfs_tuning_slot", "AUTO")
             if "nfs_export_geometry" in coll:
                 self.export_geometry = bool(coll["nfs_export_geometry"])
             try:
@@ -694,9 +821,14 @@ class ExportNFSVIV(Operator, ExportHelper):
                 labels = [label for _, _, prop, label in REAR_LAMPS if prop in missing]
                 raise ValueError("Cannot write HD lamp offsets for %s. Check the atlas and material bindings."
                                  % ", ".join(labels))
+            _body_mask(rebuilt, hd_images, hd_map, source_slots, self.tuning_mode,
+                       self.tuning_png, self.tuning_slot)
             output = write_bigf(rebuilt)
             with open(self.filepath, "wb") as f:
                 f.write(output)
+            coll["nfs_tuning_mode"] = self.tuning_mode
+            coll["nfs_tuning_png"] = self.tuning_png
+            coll["nfs_tuning_slot"] = self.tuning_slot
             if overrides:
                 coll["nfs_export_geometry"] = self.export_geometry
                 _add_lamp_previews(coll, geo)
@@ -730,6 +862,8 @@ class ExportNFSVIV(Operator, ExportHelper):
                 len(hd_images), " and HD geometry" if new_geo is not None else "")
             if saved_offsets:
                 message = "VIV saved. " + ", ".join(saved_offsets.values())
+            if self.tuning_mode == "PNG":
+                message += " | HD body mask saved"
             self.report({"INFO"}, message)
             return {"FINISHED"}
         except Exception as exc:
@@ -746,6 +880,16 @@ class ExportNFSVIV(Operator, ExportHelper):
         self.layout.label(text="Original GEO and PSH are preserved. Export mesh and UV changes for HD mode.")
         self.layout.prop(self, "export_psh_edits")
         self.layout.prop(self, "hd_palette_color")
+        box = self.layout.box()
+        box.prop(self, "tuning_mode")
+        if self.tuning_mode == "PNG":
+            row = box.row(align=True)
+            row.prop(self, "tuning_png")
+            if os.name == "nt":
+                row.operator(BrowseBodyMask.bl_idname, text="", icon='FILE_FOLDER')
+            box.prop(self, "tuning_slot")
+            box.label(text="RGBA 8-bit, same size as HD body atlas")
+            box.label(text="Transparent = base paint. Opaque = artwork.")
         fields = json.loads(self.lamp_fields)
         if fields:
             box = self.layout.box()
@@ -780,7 +924,7 @@ def menu_export(self, context):
     self.layout.operator(ExportNFSVIV.bl_idname, text="NFS High Stakes PS1 vehicle archive (.viv)")
 
 
-CLASSES = (ImportNFSVIV, ExportNFSVIV)
+CLASSES = (ImportNFSVIV, BrowseBodyMask, ExportNFSVIV)
 
 
 def register():

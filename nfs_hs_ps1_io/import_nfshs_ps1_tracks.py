@@ -17,7 +17,7 @@ from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, axis_conversion, orientation_helper
 
 from . import import_nfshs_ps1_models as geo_import
-from . import track_override
+from . import track_override, track_lighting, track_fog
 from .menu_assets import _set_pixels
 
 
@@ -561,6 +561,7 @@ def _create_track_mesh(name, vertices, faces, material_ids, records, owner, art)
 def _create_static_instances(collection_root, data, track_name, root_groups, chunk_groups,
                              art, scale_factor, axis_matrix):
     """Create linked Blender objects for track-owned static object instances."""
+    table = track_lighting.palette(data, root_groups)
     persistent = _first(root_groups, 0x21)
     persistent_groups = _children(data, persistent) if persistent else []
     midground_records = list(_iter_instance_records(data, _first(persistent_groups, 0x24)))
@@ -588,6 +589,7 @@ def _create_static_instances(collection_root, data, track_name, root_groups, chu
         mesh = _create_track_mesh(f'TrackStaticDef_{definition_index:03d}_Mesh',
                                   definition['vertices'], definition['faces'], definition['material_ids'],
                                   definition['face_records'], 0x8000 | definition_index, art)
+        track_lighting.attach(mesh, definition['vertex_offsets'], data, table)
         mesh_cache[definition_index] = mesh
         return mesh
 
@@ -677,7 +679,7 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 		raise ValueError(f'{path.name}: place its original GRP next to it or select Source GRP.')
 	data = source.read_bytes()
 	overlay = track_override.read_overlay(path, data) if is_trh else None
-	source_crc = zlib.crc32(data) if overlay else None
+	source_crc = zlib.crc32(data)
 	if overlay and overlay.geometry:
 		data = overlay.geometry
 	if len(data) < GROUP_HEADER_SIZE:
@@ -699,6 +701,7 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 		for pos in range(start, end - 11, 12):
 			centers.append(struct.unpack_from('<3i', data, pos))
 
+	table = track_lighting.palette(data, root_children)
 	track_name = source.stem
 	psh_path = str(source.with_name(track_name + '0.PSH'))
 	track_image = _read_track_psh_atlas(psh_path)
@@ -730,8 +733,9 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 		decoded = _decode_geometry(data, chunk_group, chunk_index, center, scale_factor, skip_hidden=is_trh)
 		if decoded is None:
 			continue
-		vertices, faces, material_ids, _, face_records = decoded
+		vertices, faces, material_ids, offsets, face_records = decoded
 		mesh = _create_track_mesh(f'TrackChunk_{chunk_index:03d}_Mesh', vertices, faces, material_ids, face_records, chunk_index, art)
+		track_lighting.attach(mesh, offsets, data, table)
 		obj = bpy.data.objects.new('TrackChunk_%03d' % chunk_index, mesh)
 		obj['nfs_track_chunk'] = chunk_index
 		collection.objects.link(obj)
@@ -745,6 +749,18 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 	if import_statics:
 		static_count = _create_static_instances(
 			collection, data, track_name, root_children, chunk_groups, art, scale_factor, axis_matrix)
+	tree = track_lighting.preview(collection)
+	for material in art.materials.values():
+		track_lighting.material(material, tree)
+	collection['nfs_track_light_crc'] = str(source_crc)
+	collection['nfs_light_palette'] = table.ravel().tolist()
+	try:
+		track_fog.setup(collection, art.materials.values())
+	except (OSError, ValueError) as error:
+		print(f'Track Fog unavailable: {error}')
+	first = collection.objects[0]
+	first.select_set(True)
+	context.view_layer.objects.active = first
 	return collection, objects_created, static_count
 
 
@@ -801,10 +817,14 @@ def menu_import(self, context):
 
 
 def register():
+	track_lighting.register()
+	track_fog.register()
 	bpy.utils.register_class(IMPORT_OT_nfshs_ps1_track)
 	bpy.types.TOPBAR_MT_file_import.append(menu_import)
 
 
 def unregister():
+	track_fog.unregister()
+	track_lighting.unregister()
 	bpy.types.TOPBAR_MT_file_import.remove(menu_import)
 	bpy.utils.unregister_class(IMPORT_OT_nfshs_ps1_track)

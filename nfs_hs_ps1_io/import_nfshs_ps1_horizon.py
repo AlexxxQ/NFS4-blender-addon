@@ -1,12 +1,13 @@
 """Import the track's horizon ring and sky dome as editable inward-facing geometry."""
 
 import math
+import hashlib
 import struct
 from pathlib import Path
 
 import bpy
 import numpy as np
-from bpy.props import EnumProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper, axis_conversion
 from mathutils import Matrix, Vector
 
@@ -21,12 +22,160 @@ SKY_PRESETS = (
 )
 
 
+_MODES = [
+        ('ORIGINAL', "Original", "Use the mesh Sky tint attribute"),
+        ('OFF', "Off", "Use the texture without a color multiplier"),
+        ('CUSTOM', "Custom", "Replace the original multiplier with one RGB color")]
+_SCOPES = [
+        ('ALL', "Horizon and sky", "All textured faces on the horizon mesh"),
+        ('RING', "Horizon only", "Only the horizon ring"),
+        ('SKY', "Sky only", "Only the textured sky dome")]
+
+
+class _HorizonTint:
+    tint_mode: EnumProperty(name="Texture tint", default='ORIGINAL', options={'SKIP_SAVE'}, items=_MODES)
+    tint_scope: EnumProperty(name="Apply to", default='ALL', options={'SKIP_SAVE'}, items=_SCOPES)
+    tint_rgb: FloatVectorProperty(name="Tint RGB / Hex", subtype='COLOR_GAMMA',
+        size=3, min=0, max=1, default=(1, 1, 1), options={'SKIP_SAVE'},
+        description="Click to enter RGB or Hex. White leaves the texture unchanged")
+
+    def draw_tint(self):
+        box = self.layout.box()
+        box.prop(self, "tint_mode")
+        if self.tint_mode != 'ORIGINAL':
+            box.prop(self, "tint_scope")
+        if self.tint_mode == 'CUSTOM':
+            box.prop(self, "tint_rgb")
+            box.label(text="#%02X%02X%02X" % tuple(round(c * 255) for c in self.tint_rgb))
+
+
+def _tint_override(mode, scope, rgb, ring):
+    if mode == 'ORIGINAL' or (scope != 'ALL' and (scope == 'RING') != bool(ring)):
+        return None
+    return (1.0, 1.0, 1.0) if mode == 'OFF' else tuple(rgb)
+
+
+def _preview_nodes(mat):
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return None
+    nodes = mat.node_tree.nodes
+    tint = next((node for node in nodes if node.type == 'VERTEX_COLOR'
+                 and node.layer_name == "Sky tint"), None)
+    if tint is None:
+        return None
+    for node in nodes:
+        if node.type != 'MIX_RGB' or node.blend_type != 'MULTIPLY':
+            continue
+        if not node.inputs[1].is_linked or node.inputs[1].links[0].from_node.type != 'TEX_IMAGE':
+            continue
+        socket = node.inputs[2]
+        if not socket.is_linked or socket.links[0].from_node == tint:
+            return tint, socket
+    return None
+
+
+def _refresh_tint(obj):
+    if obj.type != 'MESH' or "nfs_horizon_source" not in obj:
+        return
+    mesh = obj.data
+    layers = mesh.attributes.get("NFS horizon layer")
+    ring_slots = {}
+    if layers and layers.domain == 'FACE':
+        for face in mesh.polygons:
+            ring_slots[face.material_index] = bool(layers.data[face.index].value)
+    for index, slot in enumerate(obj.material_slots):
+        mat = slot.material
+        pair = _preview_nodes(mat)
+        if not pair:
+            continue
+        tile = mat.name.split('.')[0].removeprefix("Horizon tile ")
+        ring = ring_slots.get(index, tile.isdecimal() and int(tile) < 8)
+        rgb = _tint_override(obj.get("nfs_tint_mode", "ORIGINAL"), obj.get("nfs_tint_scope", "ALL"),
+                             obj.get("nfs_tint_rgb", (1, 1, 1)), ring)
+        tint, socket = pair
+        if rgb is None and socket.is_linked:
+            continue
+        # A duplicated horizon must not recolor the original material.
+        if mat.users > 1 or (slot.link == 'DATA' and mesh.users > 1):
+            mat = mat.copy()
+            slot.link = 'OBJECT'
+            slot.material = mat
+            tint, socket = _preview_nodes(mat)
+        links = mat.node_tree.links
+        if rgb is None:
+            links.new(tint.outputs["Color"], socket)
+        else:
+            if socket.is_linked:
+                links.remove(socket.links[0])
+            socket.default_value = (*rgb, 1.0)
+
+
+def _live_enum(label, key, items):
+    ids = tuple(item[0] for item in items)
+
+    def get(self):
+        value = self.id_data.get(key)
+        return ids.index(value) if value in ids else 0
+
+    def set_value(self, value):
+        self.id_data[key] = ids[value]
+        _refresh_tint(self.id_data)
+
+    return EnumProperty(name=label, items=items, get=get, set=set_value, options=set())
+
+
+class NFS_HorizonSettings(bpy.types.PropertyGroup):
+    mode: _live_enum("Texture tint", "nfs_tint_mode", _MODES)
+    scope: _live_enum("Apply to", "nfs_tint_scope", _SCOPES)
+
+    def get_rgb(self):
+        return tuple(self.id_data.get("nfs_tint_rgb", (1, 1, 1)))
+
+    def set_rgb(self, value):
+        self.id_data["nfs_tint_rgb"] = list(value)
+        _refresh_tint(self.id_data)
+
+    rgb: FloatVectorProperty(name="Tint RGB / Hex", subtype='COLOR_GAMMA', size=3, min=0, max=1,
+                             get=get_rgb, set=set_rgb, options=set())
+
+
+class NFS_PT_horizon_tint(bpy.types.Panel):
+    bl_label = "Horizon Tint"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "NFS4"
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj and obj.type == 'MESH' and "nfs_horizon_source" in obj
+
+    def draw(self, context):
+        settings = context.active_object.nfs_horizon_settings
+        layout = self.layout
+        obj = context.active_object
+        if obj.get("nfs_panorama") and obj.active_material and obj.active_material.use_nodes:
+            tex = next((node for node in obj.active_material.node_tree.nodes if node.type == 'TEX_IMAGE'), None)
+            if tex:
+                layout.label(text="Panorama 2:1")
+                layout.template_ID(tex, "image", open="image.open")
+        layout.prop(settings, "mode")
+        if settings.mode != 'ORIGINAL':
+            layout.prop(settings, "scope")
+        if settings.mode == 'CUSTOM':
+            layout.prop(settings, "rgb")
+            layout.label(text="#%02X%02X%02X" % tuple(round(c * 255) for c in settings.rgb))
+        if context.space_data.shading.type not in {'MATERIAL', 'RENDERED'}:
+            layout.label(text="Use Material Preview or Rendered", icon='INFO')
+        layout.operator("export_scene.nfshs_ps1_horizon", text="Export Horizon (.SKY)", icon='EXPORT')
+
+
 def _track_axis():
     return Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0)) @ axis_conversion(
         from_forward='Z', from_up='Y', to_forward='-Y', to_up='Z').to_4x4()
 
 
-def _material(name, image):
+def _material(name, image, override=None):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
@@ -47,7 +196,10 @@ def _material(name, image):
         multiply.blend_type = 'MULTIPLY'
         multiply.inputs[0].default_value = 1
         links.new(tex.outputs["Color"], multiply.inputs[1])
-        links.new(tint.outputs["Color"], multiply.inputs[2])
+        if override is None:
+            links.new(tint.outputs["Color"], multiply.inputs[2])
+        else:
+            multiply.inputs[2].default_value = (*override, 1.0)
         links.new(multiply.outputs[0], emission.inputs["Color"])
         mix = nodes.new("ShaderNodeMixShader")
         links.new(tex.outputs["Alpha"], mix.inputs[0])
@@ -73,12 +225,27 @@ def _ps1_random_samples(value):
         yield words[0]
 
 
-def _moon_image(folder):
+def _sprite_key(image):
+    return hashlib.sha256(np.asarray(image.pixels[:], dtype=np.float32).tobytes()).hexdigest()
+
+
+def _celestial_image(folder, sun, spec):
     psh = next((p for p in folder.iterdir() if p.name.casefold() == "zsfx.psh"), None)
     if psh is None:
         return None
     # Effect shapes share VRAM positions and are uploaded on demand
-    moon = _read_track_psh_atlas(str(psh), shape_name=b"MONF")
+    moon = _read_track_psh_atlas(str(psh), shape_name=b"FLR0" if sun else b"MONF")
+    if sun and moon is not None:
+        # The PSX modulates FLR0 by the track halo color, with 128 as neutral.
+        pixels = np.array(moon.pixels[:], dtype=np.float32).reshape(-1, 4)
+        pixels[:, :3] *= np.array(tuple(spec[188:191])) / 128.0
+        image = bpy.data.images.new("NFS Sunset FLR0", *moon.size, alpha=True)
+        image.pixels.foreach_set(np.clip(pixels, 0, 1).ravel())
+        image.update()
+        image.pack()
+        image["nfs_stock_sunset"] = _sprite_key(image)
+        bpy.data.images.remove(moon)
+        return image
     if moon is not None:
         moon.name = "NFS Moon MONF"
     return moon
@@ -112,7 +279,7 @@ def _celestial_preview(collection, parent, name, quads, image=None):
     return preview
 
 
-def _import_celestial(context, parent, spec, folder, axis, radius, flags, weather):
+def _import_celestial(context, parent, spec, folder, axis, radius, flags, weather, force_moon):
     turns = math.tau / 65536
     distance = radius * .96
     if flags & 0x10:
@@ -129,27 +296,89 @@ def _import_celestial(context, parent, spec, folder, axis, radius, flags, weathe
                                     math.cos(azimuth) * horizontal))
                 stars.append((axis @ (direction * distance), distance * .0016, intensity))
             _celestial_preview(context.collection, parent, "NFS Stars (Preview)", stars)
-    if flags & 0x08 and not weather:
-        moon = _moon_image(folder)
+    sun = not force_moon and (flags & 0x104) == 0x104
+    if not force_moon and flags & 4 and not sun:
+        # Procedural daytime sun has no texture. Use a transformable marker.
+        azimuth, height = struct.unpack_from('<2i', spec, 140)
+        height += struct.unpack_from('<i', spec, 192)[0]
+        angle = azimuth * turns
+        direction = Vector((math.cos(angle), height / 1000, math.sin(angle)))
+        marker = bpy.data.objects.new("NFS Sun (Direction)", None)
+        marker.parent = parent
+        marker.empty_display_type = 'SPHERE'
+        marker.empty_display_size = distance * .055
+        marker.location = axis @ (direction.normalized() * distance)
+        marker["nfs_horizon_sun"] = True
+        marker["nfs_initial_sun"] = list(marker.location)
+        context.collection.objects.link(marker)
+    if force_moon or (not weather and (flags & 0x08 or sun)):
+        moon = _celestial_image(folder, sun, spec)
+        if moon is None and force_moon:
+            raise ValueError("Moon preview requires ZSFX.PSH with MONF next to the track BIN")
         if moon is not None:
-            azimuth, height = struct.unpack_from('<2i', spec, 148)
+            azimuth, height = struct.unpack_from('<2i', spec, 140 if sun else 148)
             height += struct.unpack_from('<i', spec, 192)[0]
             angle = azimuth * turns
             direction = Vector((math.cos(angle), height / 1000, math.sin(angle)))
             center = axis @ (direction.normalized() * distance)
-            preview = _celestial_preview(context.collection, parent, "NFS Moon (Preview)",
+            preview = _celestial_preview(context.collection, parent, "NFS Sunset (Preview)" if sun else "NFS Moon (Preview)",
                                          [(center, distance * .055, 1.0)], moon)
-            preview["nfs_horizon_moon"] = True
+            preview["nfs_horizon_sun" if sun else "nfs_horizon_moon"] = True
+            if sun:
+                preview["nfs_initial_sun"] = list(center)
 
 
-def import_horizon(context, filepath, variant, radius):
-    path = Path(filepath)
-    data = path.read_bytes()
-    base = 8 + int(variant) * 0x108
-    if len(data) < base + 0x108 or struct.unpack_from('<I', data, 4)[0] <= int(variant):
-        raise ValueError("This BIN does not contain the selected track sky preset")
-    spec = data[base:base + 0x108]
-    _, weather, horizon_on, sky_on = struct.unpack_from('<4h', spec)
+def _panorama_mesh(name, radius, override):
+    columns, rows = 128, 64
+    verts = [(0, 0, -radius)]
+    for j in range(1, rows):
+        elevation = math.pi * (j / rows - .5)
+        r = radius * math.cos(elevation)
+        for i in range(columns):
+            angle = math.tau * (i / columns - .5)
+            verts.append((r * math.sin(angle), r * math.cos(angle), radius * math.sin(elevation)))
+    verts.append((0, 0, radius))
+
+    def vertex(i, j):
+        if j == 0 or j == rows:
+            return 0 if j == 0 else len(verts) - 1
+        return 1 + (j - 1) * columns + i % columns
+
+    # Share seam vertices but keep separate U=0 and U=1 corners.
+    faces, uvs = [], []
+    for j in range(rows):
+        for i in range(columns):
+            corners = [(i, j), (i+1, j), (i+1, j+1), (i, j+1)]
+            if j == 0:
+                del corners[1]
+            elif j == rows - 1:
+                corners.pop()
+            faces.append(tuple(vertex(x, y) for x, y in corners))
+            for x, y in corners:
+                u = i + .5 if y in (0, rows) else x
+                uvs.extend((u / columns, y / rows))
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    uv = mesh.uv_layers.new(name="UVMap")
+    uv.data.foreach_set("uv", np.asarray(uvs, dtype=np.float32))
+    colors = mesh.color_attributes.new(name="Sky tint", type='FLOAT_COLOR', domain='CORNER')
+    colors.data.foreach_set("color", np.ones(len(mesh.loops) * 4, dtype=np.float32))
+    mesh.attributes.new(name="NFS horizon layer", type='INT', domain='FACE')
+    image = bpy.data.images.new(name + " - replace with panorama", width=1024, height=512, alpha=False)
+    image.generated_type = 'COLOR_GRID'
+    mat = _material("Panorama 2:1", image, override)
+    nodes = mat.node_tree.nodes
+    tex = next(node for node in nodes if node.type == 'TEX_IMAGE')
+    tex.location = (-600, 300)
+    nodes.active = tex
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _stock_mesh(path, variant, spec, radius, name, axis, tint_mode, tint_scope, tint_rgb):
+    _, _, horizon_on, sky_on = struct.unpack_from('<4h', spec)
     _, angle, bottom, height = struct.unpack_from('<4i', spec, 40)
     ring = spec[72:88]
     sky_type, flags = struct.unpack_from('<2i', spec, 88)
@@ -173,8 +402,6 @@ def import_horizon(context, filepath, variant, radius):
     image = _read_track_psh_atlas(str(psh)) if needed else None
     if needed and image is None:
         raise ValueError("Could not decode the horizon PSH")
-    name = path.stem.upper() + " Horizon"
-    axis = _track_axis()
     verts, faces, face_data = [], [], []
 
     def point(a, y, scale=1):
@@ -245,22 +472,135 @@ def import_horizon(context, filepath, variant, radius):
     for polygon,(tile,coords,shade) in zip(mesh.polygons,face_data):
         if tile not in slots:
             slots[tile]=len(mesh.materials)
-            mesh.materials.append(_material("Sky gradient" if tile is None else f"Horizon tile {tile:02d}",image if tile is not None else None))
+            # Keep the original attribute intact so Original can be restored at export.
+            override = _tint_override(tint_mode, tint_scope, tint_rgb, tile is not None and tile < 8)
+            mesh.materials.append(_material("Sky gradient" if tile is None else f"Horizon tile {tile:02d}",
+                                            image if tile is not None else None, override))
         polygon.material_index=slots[tile]
         layers.data[polygon.index].value = int(tile is not None and tile < 8)
         for loop,corner in zip(polygon.loop_indices,range(4)):
             uv_layer.data[loop].uv=coords[corner]
             colors.data[loop].color=shade[corner]
+    return mesh
+
+
+def import_horizon(context, filepath, variant, radius, night_disk="ORIGINAL",
+                   tint_mode="ORIGINAL", tint_scope="ALL", tint_rgb=(1, 1, 1), panorama=False):
+    path = Path(filepath)
+    data = path.read_bytes()
+    base = 8 + int(variant) * 0x108
+    if len(data) < base + 0x108 or struct.unpack_from('<I', data, 4)[0] <= int(variant):
+        raise ValueError("This BIN does not contain the selected track sky preset")
+    spec = data[base:base + 0x108]
+    _, weather, _, sky_on = struct.unpack_from('<4h', spec)
+    name = path.stem.upper() + " Horizon"
+    axis = _track_axis()
+    flags = struct.unpack_from('<i', spec, 92)[0]
+    if panorama:
+        mesh = _panorama_mesh(name, radius, _tint_override(tint_mode, tint_scope, tint_rgb, False))
+    else:
+        mesh = _stock_mesh(path, variant, spec, radius, name, axis, tint_mode, tint_scope, tint_rgb)
     obj=bpy.data.objects.new(name,mesh)
     context.collection.objects.link(obj)
     obj["nfs_horizon_source"]=str(path)
     obj["nfs_horizon_preset"]=int(variant)
-    if sky_on and flags & 0x18:
-        _import_celestial(context, obj, spec, path.parent, axis, radius, flags, weather)
+    obj["nfs_tint_mode"] = tint_mode
+    obj["nfs_tint_scope"] = tint_scope
+    obj["nfs_tint_rgb"] = list(tint_rgb)
+    force_moon = int(variant) in (1, 3) and night_disk == "MOON"
+    if sky_on:
+        _import_celestial(context, obj, spec, path.parent, axis, radius, flags, weather, force_moon)
+    if panorama:
+        obj["nfs_panorama"] = True
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
     return obj
 
 
-def export_horizon(obj, depsgraph, destination):
+def _sun_direction(obj, depsgraph):
+    suns = [child for child in obj.children if child.get("nfs_horizon_sun")]
+    if not suns:
+        return None
+    if len(suns) > 1:
+        raise ValueError("Keep only one sun under the horizon")
+    sun = suns[0].evaluated_get(depsgraph)
+    center = Vector((0, 0, 0))
+    if sun.type == 'MESH':
+        if not sun.data.vertices:
+            raise ValueError("Empty sun mesh")
+        center = sum((v.co for v in sun.data.vertices), center) / len(sun.data.vertices)
+    # Older sunset previews store their initial position in the quad vertices.
+    initial = Vector(sun.get("nfs_initial_sun", center))
+    position = sun.matrix_world @ center
+    if position.length < 1e-5:
+        raise ValueError("Move the sun away from the sky origin")
+    if (position.normalized() - initial.normalized()).length < 1e-5:
+        return None
+    direction = _track_axis().inverted().to_3x3() @ position.normalized()
+    return tuple(round(component * 1000) for component in direction)
+
+
+def _extended_sky_tint(obj, mesh, layers, transform):
+    # Rebuild the five original latitude bands over the edited dome.
+    source = Path(obj.get("nfs_horizon_source", ""))
+    if not source.is_file():
+        return {}
+    base = 8 + int(obj.get("nfs_horizon_preset", 0)) * 0x108
+    spec = source.read_bytes()[base:base + 0x108]
+    if len(spec) < 0x108:
+        return {}
+    kind, flags = struct.unpack_from("<2i", spec, 88)
+    turns = math.tau / 65536
+    sun = struct.unpack_from("<i", spec, 140)[0] * turns
+    offset = struct.unpack_from("<i", spec, 192)[0] / 1000
+    angles = struct.unpack_from("<5i", spec, 216) if flags & 0x80 else [
+        i * (2048 if flags & 2 and i < 4 else 4096) for i in range(5)]
+    bands = [math.asin(math.sin(math.atan2(math.sin(a*turns)+offset,
+                                           math.cos(a*turns)))) for a in angles]
+    if any(b <= a for a, b in zip(bands, bands[1:])):
+        return {}
+    directions = {}
+    for face in mesh.polygons:
+        if layers and layers.domain == 'FACE' and layers.data[face.index].value:
+            continue
+        for index in face.vertices:
+            if index not in directions:
+                x, y, z = transform @ mesh.vertices[index].co
+                directions[index] = (math.atan2(y, math.hypot(x, z)), math.atan2(x, z))
+    if not directions:
+        return {}
+    low = min(v[0] for v in directions.values())
+    high = max(v[0] for v in directions.values())
+    if high-low < 1e-5 or (low >= bands[0]-1e-5 and high <= bands[-1]+1e-5):
+        return {}
+    def row_color(row, weight):
+        if kind == 1 and not flags & 0x20:
+            row, weight = 0, 0
+        start = 96 + 4*row
+        scale = 128 if kind == 1 else 255
+        return [(spec[k] + int((spec[k+20]-spec[k])/8)*weight)/scale
+                for k in range(start, start+3)]
+    result = {}
+    for index, (latitude, longitude) in directions.items():
+        lat = bands[0] + (latitude-low)/(high-low)*(bands[-1]-bands[0])
+        row = next((i for i in range(3) if lat <= bands[i+1]), 3)
+        fraction = (lat-bands[row])/(bands[row+1]-bands[row])
+        col = ((longitude+sun-math.pi/2)*16/math.tau) % 16
+        weight = min(col, 16-col)
+        if abs(math.cos(latitude)) < 1e-5:
+            weight = 4
+        result[index] = tuple(a+(b-a)*fraction for a,b in
+                              zip(row_color(row, weight), row_color(row+1, weight)))
+    return result
+
+
+def export_horizon(obj, depsgraph, destination, tint_mode=None, tint_scope=None, tint_rgb=None):
+    if tint_mode is None:
+        tint_mode = obj.get("nfs_tint_mode", "ORIGINAL")
+    if tint_scope is None:
+        tint_scope = obj.get("nfs_tint_scope", "ALL")
+    if tint_rgb is None:
+        tint_rgb = obj.get("nfs_tint_rgb", (1, 1, 1))
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh()
     if mesh is None:
@@ -275,6 +615,7 @@ def export_horizon(obj, depsgraph, destination):
         tints = mesh.color_attributes.get("Sky tint")
         layers = mesh.attributes.get("NFS horizon layer")
         transform = _track_axis().inverted() @ evaluated.matrix_world
+        projected = _extended_sky_tint(obj, mesh, layers, transform) if tint_mode == "ORIGINAL" else {}
         images, image_ids, material_info = [], {}, {}
 
         def image_index(image):
@@ -311,38 +652,57 @@ def export_horizon(obj, depsgraph, destination):
                 spans[-1][1] += 3
             else:
                 spans.append([len(vertices) // 40, 3, image_id, layer])
+            # An untextured sky uses vertex RGB as its actual gradient.
+            override = None if image_id == 0xffffffff else _tint_override(tint_mode, tint_scope, tint_rgb, layer)
             for li in tri.loops:
                 position = transform @ mesh.vertices[mesh.loops[li].vertex_index].co
                 shade = tints.data[li].color if tints and tints.domain == 'CORNER' else color
+                if projected and not layer and image_id != 0xffffffff:
+                    override = projected.get(mesh.loops[li].vertex_index)
+                if override is not None:
+                    shade = (*override, shade[3])
                 values = (*position, 1.0, *uv.data[li].uv, *shade)
                 if not all(math.isfinite(x) and abs(x) <= 1e6 for x in values):
                     raise ValueError("The sky mesh contains invalid coordinates, UVs or colors")
                 vertices.extend(struct.pack('<10f', *values))
+        direction = _sun_direction(obj, depsgraph)
         moon_sources = set()
+        sun = False
         for child in obj.children:
-            if child.type != 'MESH' or not (child.get("nfs_horizon_moon")
+            if child.type != 'MESH' or not (child.get("nfs_horizon_sun") or child.get("nfs_horizon_moon")
                                            or child.name.split('.', 1)[0] == "NFS Moon (Preview)"):
                 continue
+            sun = sun or bool(child.get("nfs_horizon_sun"))
             for slot in child.material_slots:
                 mat = slot.material
                 if mat and mat.use_nodes and mat.node_tree:
                     moon_sources.update(n.image for n in mat.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image)
         if len(moon_sources) > 1:
-            raise ValueError("Use one Image Texture for the moon object")
-        moon_index = image_index(next(iter(moon_sources), None))
+            raise ValueError("Use one Image Texture for the celestial object")
+        sprite = next(iter(moon_sources), None)
+        # Keep the original PSX blend and tint until the sunset is edited.
+        if sun and sprite and sprite.get("nfs_stock_sunset") == _sprite_key(sprite):
+            sprite = None
+        moon_index = image_index(sprite)
 
         total_bytes = 0
         for image in images:
             width, height = image.size
             total_bytes += width * height * 4
             if not (1 <= width <= 4096 and 1 <= height <= 4096) or total_bytes > 96 * 1024**2:
-                raise ValueError("Horizon images must be at most 4096×4096 and 96 MiB total")
+                raise ValueError("Horizon images must be at most 4096Р В РІР‚СљР Р†Р вЂљРІР‚Сњ4096 and 96 MiB total")
         temp = destination.with_name(destination.name + ".tmp")
         try:
             with temp.open('wb') as stream:
-                magic = b'NFSSKY1\0' if moon_index == 0xffffffff else b'NFSSKY2\0'
+                magic = b'NFSSKY1\0' if moon_index == 0xffffffff else (b'NFSSKY3\0' if sun else b'NFSSKY2\0')
+                if direction is not None:
+                    if any(c.get("nfs_horizon_moon") for c in obj.children):
+                        raise ValueError("Choose either a moon or a moved sun")
+                    magic = b'NFSSKY4\0'
                 stream.write(struct.pack('<8sIII', magic, len(vertices)//40, len(spans), len(images)))
-                if moon_index != 0xffffffff:
+                if direction is not None:
+                    stream.write(struct.pack('<I3i', moon_index, *direction))
+                elif moon_index != 0xffffffff:
                     stream.write(struct.pack('<I', moon_index))
                 stream.write(vertices)
                 for span in spans:
@@ -361,25 +721,38 @@ def export_horizon(obj, depsgraph, destination):
         evaluated.to_mesh_clear()
 
 
-class IMPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ImportHelper):
+class IMPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ImportHelper, _HorizonTint):
     bl_idname="import_scene.nfshs_ps1_horizon"
     bl_label="Import NFS HS PS1 Horizon"
     bl_options={'UNDO'}
     filename_ext=".bin"
     filter_glob: StringProperty(default="*.bin;*.BIN",options={'HIDDEN'})
     variant: EnumProperty(name="Sky preset", items=SKY_PRESETS)
+    night_disk: EnumProperty(name="Night sky", default="ORIGINAL", options={'SKIP_SAVE'}, items=[
+        ("ORIGINAL", "Original track", "Use the track sunset, moon or empty sky"),
+        ("MOON", "Moon", "Use the moon instead of the original night disc")])
+    panorama: BoolProperty(name="Full sphere (2:1 panorama)", default=False, options={'SKIP_SAVE'},
+        description="Replace the dome and horizon ring with a UV sphere for one equirectangular image")
     radius: FloatProperty(name="Radius",default=320,min=1,soft_max=2000)
+
+    def draw(self, context):
+        self.layout.prop(self, "variant")
+        self.layout.prop(self, "night_disk")
+        self.layout.prop(self, "radius")
+        self.layout.prop(self, "panorama")
+        self.draw_tint()
 
     def execute(self, context):
         try:
-            import_horizon(context,self.filepath,self.variant,self.radius)
+            import_horizon(context, self.filepath, self.variant, self.radius, self.night_disk,
+                           self.tint_mode, self.tint_scope, self.tint_rgb, self.panorama)
         except (OSError,ValueError,struct.error) as error:
             self.report({'ERROR'},str(error))
             return {'CANCELLED'}
         return {'FINISHED'}
 
 
-class EXPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ExportHelper):
+class EXPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ExportHelper, _HorizonTint):
     bl_idname = "export_scene.nfshs_ps1_horizon"
     bl_label = "Export NFS HS PS1 Horizon"
     filename_ext = ".SKY"
@@ -406,12 +779,17 @@ class EXPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ExportHelper):
         preset = str(context.active_object.get("nfs_horizon_preset", 0))
         if not self.properties.is_property_set("variant"):
             self.variant = preset if preset in {item[0] for item in SKY_PRESETS} else '0'
+        obj = context.active_object
+        for key in ("tint_mode", "tint_scope", "tint_rgb"):
+            if not self.properties.is_property_set(key) and "nfs_" + key in obj:
+                setattr(self, key, obj["nfs_" + key])
         self.filepath = ""
         self.filepath = str(self.destination(context))
         return ExportHelper.invoke(self, context, event)
 
     def draw(self, context):
         self.layout.prop(self, "variant")
+        self.draw_tint()
 
     def check(self, context):
         if not self.poll(context):
@@ -428,7 +806,18 @@ class EXPORT_OT_nfshs_ps1_horizon(bpy.types.Operator, ExportHelper):
             self.report({'ERROR'}, f"Use {destination.name} for the selected sky preset")
             return {'CANCELLED'}
         try:
-            export_horizon(context.active_object, context.evaluated_depsgraph_get(), Path(self.filepath))
+            obj = context.active_object
+            settings = {key: getattr(self, key) for key in ("tint_mode", "tint_scope", "tint_rgb")
+                        if self.properties.is_property_set(key)}
+            export_horizon(obj, context.evaluated_depsgraph_get(), Path(self.filepath), **settings)
+            changed = any(key != "tint_rgb" and obj.get("nfs_" + key) != value
+                          for key, value in settings.items())
+            if "tint_rgb" in settings:
+                changed |= tuple(obj.get("nfs_tint_rgb", (1, 1, 1))) != tuple(settings["tint_rgb"])
+            for key, value in settings.items():
+                obj["nfs_" + key] = list(value) if key == "tint_rgb" else value
+            if changed:
+                _refresh_tint(obj)
         except (OSError, ValueError, RuntimeError, struct.error) as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
@@ -445,6 +834,9 @@ def menu_export(self, context):
 
 
 def register():
+    bpy.utils.register_class(NFS_HorizonSettings)
+    bpy.types.Object.nfs_horizon_settings = bpy.props.PointerProperty(type=NFS_HorizonSettings)
+    bpy.utils.register_class(NFS_PT_horizon_tint)
     bpy.utils.register_class(IMPORT_OT_nfshs_ps1_horizon)
     bpy.utils.register_class(EXPORT_OT_nfshs_ps1_horizon)
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
@@ -452,6 +844,9 @@ def register():
 
 
 def unregister():
+    bpy.utils.unregister_class(NFS_PT_horizon_tint)
+    del bpy.types.Object.nfs_horizon_settings
+    bpy.utils.unregister_class(NFS_HorizonSettings)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
     bpy.utils.unregister_class(EXPORT_OT_nfshs_ps1_horizon)
