@@ -221,7 +221,7 @@ def read_object(object):
 	source_uv_layer = object.data.uv_layers.active
 	if source_uv_layer is None:
 		print("ERROR: mesh %s has no active UV layer." % object.name)
-		return (0, 0, [], {}, [], 1)
+		return (0, 0, [], {}, [], 1, [])
 	uv_layer_name = source_uv_layer.name
 	# Export the edited source mesh directly when no visible modifier changes its
 	# geometry. Blender's evaluated to_mesh() can expose a different active UV
@@ -236,13 +236,13 @@ def read_object(object):
 		mesh = object.data
 	if mesh is None:
 		print("ERROR: could not evaluate mesh %s for GEO export." % object.name)
-		return (0, 0, [], {}, [], 1)
+		return (0, 0, [], {}, [], 1, [])
 	triangulated_mesh = None
 	try:
 		if mesh.uv_layers.get(uv_layer_name) is None:
 			print("ERROR: evaluated mesh %s does not contain its source UV layer %s." %
 			      (mesh.name, uv_layer_name))
-			return (0, 0, [], {}, [], 1)
+			return (0, 0, [], {}, [], 1, [])
 		if any(len(face.vertices) > 3 for face in mesh.polygons):
 			bm = bmesh.new()
 			try:
@@ -335,18 +335,26 @@ def _read_object_mesh(object, mesh, uv_layer_name):
 			print("ERROR: face without material found on mesh %s." % mesh.name)
 			return (numVertex, numFacet, vertices, normals, faces, 1, [])
 		
-		textureIndex = int(mesh.materials[face.material_index].name)
+		material_name = mesh.materials[face.material_index].name
+		base, dot, suffix = material_name.rpartition(".")
+		key = base if dot and suffix.isdecimal() else material_name
+		if key.casefold() == "top":
+			# The roadster roof shares texture 4 with reflective body panels.
+			textureIndex = 4
+			flag |= 0x4000
+		else:
+			if not key.isdecimal() or int(key) > 255:
+				raise ValueError(f"{mesh.name}: expected a GEO material number or top, got {material_name!r}")
+			textureIndex = int(key)
 		
 		if len(face.vertices) > 3:
 			print("ERROR: non triangular face on mesh %s." % mesh.name)
 			return (numVertex, numFacet, vertices, normals, faces, 1, [])
 		
 		vertexId0, vertexId1, vertexId2 = vertexIds
-		if any(vertex_id < 0 or vertex_id > 0xFF for vertex_id in vertexIds):
-			print("ERROR: PS1 GEO stores face vertex indices in one byte; mesh %s references vertex index %d." %
-			      (mesh.name, max(vertexIds)))
-			return (numVertex, numFacet, vertices, normals, faces, 1, [])
-		
+
+
+
 		exact_uvs = []
 		for i, uv in enumerate(uvs):
 			u = float(uv[0])
@@ -384,9 +392,9 @@ def write_Transformer_zFacet(f, Transformer_zFacet):
 	
 	f.write(struct.pack('<h', flag))
 	f.write(struct.pack('<B', textureIndex))
-	f.write(struct.pack('<B', vertexId0))
-	f.write(struct.pack('<B', vertexId1))
-	f.write(struct.pack('<B', vertexId2))
+	# Wide triangles are degenerate in the legacy stream. v3 stores their full indices.
+	ids = (vertexId0, vertexId1, vertexId2)
+	f.write(struct.pack('<3B', *(ids if max(ids) <= 255 else (0, 0, 0))))
 	write_Transformer_zUV(f, uv0)
 	write_Transformer_zUV(f, uv1)
 	write_Transformer_zUV(f, uv2)
@@ -436,6 +444,7 @@ def write_Transformer_zScene(file_path, export_traffic, Transformer_zScene):
 	
 	unk0, unk1, Transformer_zObjects = Transformer_zScene
 	
+	wide = any(obj[0] > 256 for obj in Transformer_zObjects)
 	with open(file_path, "wb") as f:
 		f.write(struct.pack('<57I', *unk0))
 		f.write(struct.pack('<90I', *unk1))
@@ -443,7 +452,7 @@ def write_Transformer_zScene(file_path, export_traffic, Transformer_zScene):
 		for index in range(0, len(Transformer_zObjects)):
 			Transformer_zObj = Transformer_zObjects[index]
 			write_Transformer_zObj(f, export_traffic, index, Transformer_zObj)
-		if not export_traffic:
+		if wide or not export_traffic:
 			payload = bytearray()
 			for Transformer_zObj in Transformer_zObjects:
 				faces = Transformer_zObj[8]
@@ -457,8 +466,12 @@ def write_Transformer_zScene(file_path, export_traffic, Transformer_zScene):
 					if len(face) < 14:
 						return 1
 					payload += struct.pack('<6f', *(float(face[i]) for i in range(8, 14)))
+			if wide:
+				for obj in Transformer_zObjects:
+					for face in obj[8]:
+						payload += struct.pack('<3H', *face[2:5])
 			f.write(b'NFSUV16\0')
-			f.write(struct.pack('<HHI', 2, len(Transformer_zObjects), len(payload)))
+			f.write(struct.pack('<HHI', 3 if wide else 2, len(Transformer_zObjects), len(payload)))
 			f.write(payload)
 	
 	return 0

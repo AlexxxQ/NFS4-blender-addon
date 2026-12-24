@@ -479,7 +479,7 @@ def detect_geo_traffic(data):
 				return is_traffic
 			if len(data) - cursor >= 16 and data[cursor:cursor + 8] == b'NFSUV16\0':
 				version, objects, size = struct.unpack_from('<HHI', data, cursor + 8)
-				if version in (1, 2) and objects == 57 and size == len(data) - cursor - 16:
+				if version in (1, 2, 3) and objects == 57 and size == len(data) - cursor - 16:
 					return is_traffic
 	raise ValueError("Invalid GEO object layout")
 
@@ -494,16 +494,16 @@ def read_Transformer_zScene(file_path, is_traffic):
 		for index in range(57):
 			Transformer_zObj = read_Transformer_zObj(f, is_traffic, index)
 			Transformer_zObjects.append(Transformer_zObj)
-		if not is_traffic:
+		if f.tell() < os.fstat(f.fileno()).st_size:
 			extension = f.read(16)
 			if len(extension) == 16 and extension[:8] == b'NFSUV16\0':
 				version, object_count, payload_size = struct.unpack('<HHI', extension[8:])
 				payload = f.read(payload_size)
-				if version in (1, 2) and object_count == 57 and len(payload) == payload_size:
+				if version in (1, 2, 3) and object_count == 57 and len(payload) == payload_size:
 					cursor = 0
 					valid = True
 					for Transformer_zObj in Transformer_zObjects:
-						if version == 2:
+						if version >= 2:
 							if cursor + 2 > len(payload):
 								valid = False
 								break
@@ -521,18 +521,28 @@ def read_Transformer_zScene(file_path, is_traffic):
 							break
 						facet_count = struct.unpack_from('<H', payload, cursor)[0]
 						cursor += 2
-						face_stride = 24 if version == 2 else 12
+						face_stride = 24 if version >= 2 else 12
 						if facet_count != len(faces) or cursor + facet_count * face_stride > len(payload):
 							valid = False
 							break
 						for face in faces:
-							if version == 2:
+							if version >= 2:
 								face.extend(struct.unpack_from('<6f', payload, cursor))
 								face.append(2)
 								cursor += 24
 							else:
 								face.extend(struct.unpack_from('<6H', payload, cursor))
 								cursor += 12
+					if version == 3:
+						if not valid or cursor + sum(obj[1] * 6 for obj in Transformer_zObjects) != len(payload):
+							raise ValueError("Invalid HD GEO index table")
+						for obj in Transformer_zObjects:
+							for face in obj[8]:
+								ids = struct.unpack_from('<3H', payload, cursor)
+								if max(ids) >= obj[0]:
+									raise ValueError("HD GEO vertex index outside mesh")
+								face[2:5] = ids
+								cursor += 6
 					if not valid or cursor != len(payload):
 						for Transformer_zObj in Transformer_zObjects:
 							for face in Transformer_zObj[8]:
@@ -607,9 +617,10 @@ def create_object(index, vertices, normals, faces):
 		
 		BMFace.index = i
 		BMFace.smooth = True
-		BMFace[flag] = _flag
-		
-		material_name = str(textureIndex)
+		matte_top = textureIndex == 4 and (_flag & 0x4000) != 0
+		BMFace[flag] = _flag & ~0x4000 if matte_top else _flag
+
+		material_name = "top" if matte_top else str(textureIndex)
 		mat = bpy.data.materials.get(material_name)
 		if mat == None:
 			mat = bpy.data.materials.new(material_name)

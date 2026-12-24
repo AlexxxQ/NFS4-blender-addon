@@ -17,7 +17,7 @@ from bpy.props import BoolProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper, axis_conversion, orientation_helper
 
 from . import import_nfshs_ps1_models as geo_import
-from . import track_override, track_lighting, track_fog
+from . import track_override, track_lighting, track_fog, track_halos
 from .menu_assets import _set_pixels
 
 
@@ -669,7 +669,7 @@ def _read_hd_atlas(name, overlay):
 
 
 def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
-				 global_matrix=None, import_statics=True, source_grp=''):
+				 global_matrix=None, import_statics=True, source_grp='', import_halos=True):
 	path = Path(filepath)
 	is_trh = path.suffix.casefold() == '.trh'
 	source = path
@@ -758,6 +758,8 @@ def import_track(context, filepath, clear_scene=True, scale_factor=0.01,
 		track_fog.setup(collection, art.materials.values())
 	except (OSError, ValueError) as error:
 		print(f'Track Fog unavailable: {error}')
+	if import_halos:
+		track_halos.load(collection, path)
 	first = collection.objects[0]
 	first.select_set(True)
 	context.view_layer.objects.active = first
@@ -775,6 +777,7 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 	source_grp: StringProperty(name='Source GRP', subtype='FILE_PATH',
 		description='Original GRP for a TRH stored outside its DATA folder. Leave empty to use the adjacent GRP')
 	clear_scene: BoolProperty(name='Clear Scene', default=True)
+	import_halos: BoolProperty(name='Import Halos', default=True)
 	import_statics: BoolProperty(name='Import Static Objects', description='Import signs, lamps, roadside props, and other track object instances', default=True)
 	scale_factor: FloatProperty(name='Scale', description='Scales the PS1 track world coordinates', default=0.01, min=0.0001, max=1.0)
 
@@ -795,6 +798,7 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 				global_matrix,
 				self.import_statics,
 				self.source_grp,
+				self.import_halos,
 			)
 		except Exception as error:
 			self.report({'ERROR'}, str(error))
@@ -806,6 +810,7 @@ class IMPORT_OT_nfshs_ps1_track(Operator, ImportHelper):
 		layout = self.layout
 		layout.prop(self, 'clear_scene')
 		layout.prop(self, 'import_statics')
+		layout.prop(self, 'import_halos')
 		layout.prop(self, 'scale_factor')
 		layout.prop(self, 'axis_forward')
 		layout.prop(self, 'axis_up')
@@ -819,11 +824,13 @@ def menu_import(self, context):
 def register():
 	track_lighting.register()
 	track_fog.register()
+	track_halos.register()
 	bpy.utils.register_class(IMPORT_OT_nfshs_ps1_track)
 	bpy.types.TOPBAR_MT_file_import.append(menu_import)
 
 
 def unregister():
+	track_halos.unregister()
 	track_fog.unregister()
 	track_lighting.unregister()
 	bpy.types.TOPBAR_MT_file_import.remove(menu_import)

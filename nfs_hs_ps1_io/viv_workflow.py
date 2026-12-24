@@ -187,11 +187,18 @@ def _collection_materials(collection):
             if material is None or "nfs_lamp_preview" in material:
                 continue
             try:
-                texture_index = int(material.name.split('.', 1)[0])
+                key = material.name.split('.', 1)[0]
+                if key.casefold() == "top":
+                    materials.setdefault(4, material)
+                    continue
+                texture_index = int(key)
             except (TypeError, ValueError):
                 continue
             if 0 <= texture_index < 51:
-                materials.setdefault(texture_index, material)
+                if texture_index == 4 and materials.get(4) and materials[4].name.split('.', 1)[0].casefold() == "top":
+                    materials[4] = material
+                else:
+                    materials.setdefault(texture_index, material)
     return materials
 
 
@@ -700,7 +707,7 @@ class ExportNFSVIV(Operator, ExportHelper):
                     geo_status = geo_export.main(context, temp, is_traffic, default_geo_matrix(), [coll],
                                                 rear_lamps=lamp_materials, reference=reference)
                     if geo_status != {"FINISHED"}:
-                        raise ValueError("GEO export was cancelled. Check the Blender console; PS1 GEO face indices are one byte, so a face cannot reference a vertex above index 255.")
+                        raise ValueError("GEO export was cancelled. Check the Blender console for the mesh name and error. HD GEO supports up to 65535 vertices and 65535 triangles per mesh.")
                     exported = os.path.join(temp, coll.name)
                     if not os.path.isfile(exported):
                         candidates = [os.path.join(temp, n) for n in os.listdir(temp) if n.lower().endswith(".geo")]

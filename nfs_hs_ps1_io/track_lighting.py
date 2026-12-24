@@ -13,6 +13,10 @@ GROUP = "nfs_track_light_shader"
 
 def collection(context):
     obj = context.active_object
+    if obj and obj.get('nfs_halo_sprite'):
+        obj = obj.parent
+    if obj and obj.get('nfs_halo_root'):
+        return obj['nfs_halo_root']
     if obj and ('nfs_track_instance_offset' in obj or 'nfs_track_chunk' in obj):
         for root in context.scene.collection.children_recursive:
             if 'nfs_track_source' in root and obj.name in root.all_objects:

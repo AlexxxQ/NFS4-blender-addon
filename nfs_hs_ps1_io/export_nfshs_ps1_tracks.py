@@ -15,7 +15,7 @@ from bpy_extras.io_utils import ExportHelper
 from mathutils import Matrix
 from mathutils.kdtree import KDTree
 
-from . import track_lighting, track_override, track_fog
+from . import track_lighting, track_override, track_fog, track_halos
 from . import import_nfshs_ps1_tracks as track
 from .menu_assets import _read_pixels
 from .track_override import (
@@ -491,7 +491,7 @@ def export_track(context, collection, destination, atlas_path='', lighting_only=
         header[3] = len(geometry)
         payload = geometry + tail
         header[-1] = zlib.crc32(payload)
-        track_fog.write_track(collection, destination, HEADER.pack(*header) + payload)
+        track_halos.write_track(collection, destination, HEADER.pack(*header) + payload)
         return len(seen_chunks), len(seen_instances), 0, 0, 0
     if len(overrides) > 64512:
         raise ValueError('Too many individually edited UV polygons in one track.')
@@ -515,7 +515,7 @@ def export_track(context, collection, destination, atlas_path='', lighting_only=
         payload += b''.join(FACE_NORMALS.pack(key, normals[key][0], *normals[key][1]) for key in sorted(normals))
     header = HEADER.pack(magic, len(source), zlib.crc32(source), len(geometry),
                          width, height, len(defaults), len(overrides), zlib.crc32(payload))
-    track_fog.write_track(collection, destination, header + payload)
+    track_halos.write_track(collection, destination, header + payload)
     uv_count = sum((record[0] & KEEP_SOURCE_UV) == 0 for record in overrides.values())
     return len(seen_chunks), len(seen_instances), uv_count, weld_count, len(normals)
 
@@ -540,6 +540,8 @@ class EXPORT_OT_nfshs_ps1_track(Operator, ExportHelper):
     def draw(self, context):
         self.layout.prop(self, 'lighting_only')
         root = _collection(context)
+        if root and root.get('nfs_halos'):
+            self.layout.label(text='Halo edits update the adjacent .LGT', icon='INFO')
         if root and track_fog.ORIGINAL in root:
             path, index = track_fog.location(root)
             self.layout.label(text=f'Fog edits update {path.name} · {track_fog.VARIANTS[index]}', icon='INFO')
